@@ -10,7 +10,7 @@ public readonly record struct P3(float X, float Y, float Z)
     }
 }
 
-public readonly record struct Mate(int Slot, P3 Pos, bool Bot = true);
+public readonly record struct Mate(int Slot, P3 Pos, bool Bot = true, P3 Vel = default, bool Priority = false);
 public static class Ang
 {
     public static float Delta(float to, float from) => ((to - from + 540) % 360 + 360) % 360 - 180;
@@ -128,7 +128,7 @@ public sealed class SiteSquad
             return;
         }
 
-        var valid = team.Where(p => p.Bot && SameFloor(p.Pos, c) && p.Pos.Dist2D(c) <= Outer).ToDictionary(p => p.Slot);
+        var valid = team.Where(p => p.Bot && !p.Priority && SameFloor(p.Pos, c) && p.Pos.Dist2D(c) <= Outer).ToDictionary(p => p.Slot);
         foreach (int slot in Anchors.Keys.ToArray())
             if (!valid.ContainsKey(slot))
                 Anchors.Remove(slot);

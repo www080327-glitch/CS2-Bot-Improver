@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../src/Policy.cs" Link="Policy.cs" />
+    <Compile Include="../src/BotMotion.cs" Link="BotMotion.cs" />
   </ItemGroup>
 </Project>

@@ -6,7 +6,7 @@
     <Deterministic>true</Deterministic>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <AssemblyName>FairPractice</AssemblyName>
     <RefsDir Condition="'$(RefsDir)' == ''">../deps/v1410</RefsDir>
   </PropertyGroup>

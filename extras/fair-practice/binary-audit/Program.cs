@@ -35,7 +35,18 @@ foreach (var dir in new[]
         "get_PinPulled",
         "get_BlindUntilTime",
         "get_IsBot",
-        "get_HasBeenControlledByPlayerThisRound"
+        "get_HasBeenControlledByPlayerThisRound",
+        "get_ControllingBot",
+        "get_LookYawVel",
+        "get_LookPitchVel",
+        "get_IsFullAuto",
+        "get_OwnerEntity",
+        "get_IsHeldByPlayer",
+        "get_LookAtSpot",
+        "get_InitialVelocity",
+        "get_ActiveWeapon",
+        "get_ThrowAnimating",
+        "get_IsStuck"
     };
     Check(req.All(refs.Contains), dir + " compiled IL uses expected NPC-only senses and veto API");
     var forbid = new[]
@@ -55,9 +66,22 @@ foreach (var dir in new[]
         "SetStateChanged",
         "StartRecord",
         "SwitchBotWeapon",
-        "LoadReplay"
+        "LoadReplay",
+        "get_TargetSpot",
+        "get_TargetSpotPredicted",
+        "get_LastEnemyPosition",
+        "get_LookYaw",
+        "get_LookPitch",
+        "get_AimPunchServices",
+        "get_FlRecoilIndex",
+        "get_IRecoilIndex",
+        "get_AccuracyPenalty",
+        "get_AimGoal",
+        "get_AimError",
+        "set_EyeAngles",
+        "Lock"
     };
-    Check(!forbid.Any(refs.Contains), dir + " no spawn, item grant, aim actuator, synthetic input, memory patch or shell command APIs in compiled plugin");
+    Check(!forbid.Any(refs.Contains), dir + " no listed spawn/grant/aim-target/recoil/replay or command APIs in compiled plugin");
     var hasNative = md.MethodDefinitions.Any(h => (md.GetMethodDefinition(h).Attributes & System.Reflection.MethodAttributes.PinvokeImpl) != 0);
     Check(!hasNative, dir + " no P/Invoke");
 }

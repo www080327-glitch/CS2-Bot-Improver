@@ -1,12 +1,46 @@
-# FairPractice (opt-in, Windows LAN practice)
+# FairPractice V2 (0.2.0, opt-in, Windows LAN practice)
 
-This optional competitive 5v5 preset trades perfect shots and scripted grenades for a practice opponent whose mistakes make sense. It leaves the stock release, matchmaking and human-controlled players alone. It is **not** a new default or a measured matchmaking rank.
+[中文安装提示词与五分钟实测单](INSTALL.zh-CN.md) · [Build/test receipt](verification/v2.json)
 
-- **Aim:** The bot must actually see its opponent, wait through a variable reaction window, and settle after a large change of view before a native shot is allowed. The plug-in can block fire; it never sets an aim point, writes camera angles or requests a shot. The profile changes also soften the stock snap. A visually fast turn can still happen without an instant hit.
-- **Movement:** On the planting side, up to two separated, same-floor bots stay near the team’s plant instead of all following a chase. They brake or backtrack only to a short, recently traversed position. Other bots keep native navigation. Damage, nearby fire, ladders and the end of the timer release the hold. This is not a replacement navigation mesh.
-- **Utility:** Bots buy, equip and throw using the game’s inventory. Before the pin is pulled, the plug-in can veto a throw through a teammate or defer a duplicate. It never gives items or spawns projectiles. Apart from the opt-in practice preset, other difficulties/installs are unaffected.
+This add-on is for private, conventional 5v5 practice only. It changes **server NPCs**, not a
+human player's controls, matchmaking, the game executable or game security settings. It is not
+a measured matchmaking rank. Nothing in this branch updates an existing installation by itself.
 
-The runtime requires `sv_lan 1`, conventional competitive mode and the stock `botcontroller:api`; it ignores humans and bots a human has taken over. Normal rounds use game purchases and inventory limits, not synthetic grenade lineups. Aim, buy, reveal and grenade components that conflict with this preset are disabled **only in the user-selected private copy**.
+- **Turns:** The active stock bot profiles have separate navigation/combat spring settings.
+  In addition to the reaction gate, a rate brake scales down the bot controller's existing
+  [LookYawVel / LookPitchVel](https://docs.cssharp.dev/api/CounterStrikeSharp.API.Core.CCSBot.html)
+  together. The three policy ceilings are 315 / 235 / 185 (roam / engaged / equipment) with
+  acceleration and reversal limits. It never chooses a heading, writes eye angles, or moves
+  a stationary view. These are caps on **sampled controller input rates**, not a promise that
+  spectator interpolation or all engine turns stay under those numbers.
+- **Sustained fire:** Native recoil and accuracy remain intact. Only confirmed full-auto
+  weapon-fire events on the same item can request a short pause. The policy varies runs of
+  4–8 events (3–5 when moving) with 170–300 ms pauses; the engine may stop sooner. A change
+  of item, reload or natural pause resets it. No aim point, head selection, recoil correction,
+  wall-spam, synthetic attack or guaranteed shot is added.
+- **Movement:** Both teams yield briefly to a slower teammate in the same lane, with a
+  deterministic right of way for face-to-face traffic. Humans and objective actions have
+  priority. Native routing takes over on damage, hazards, ladders, doors, stuck detection and
+  cooldown. On the planting side, up to two separated non-carriers check an outbound chase
+  near their own site using only short recent footsteps. Others continue native navigation.
+  This is **not** a new navigation mesh or a promised win-rate increase.
+- **Utility:** Stock AI buys, chooses, draws and releases its own items. The add-on does not
+  manufacture an equip or throw. It vetoes both native attack modes on a grenade equip notice
+  and rechecks active serial, inventory, owner, held flag, draw (380 ms), stable alignment
+  (125 ms), freshness of the bot's own LookAtSpot, teammates and duplicate use before the pin.
+  Missing intent blocks rather than inventing a trajectory. The native look point is a
+  proxy, not proof of an intended landing spot. After a pin/throw animation starts, suppressing
+  Attack could itself trigger release; the plugin **never forces release or rewrites a live
+  projectile**. It separately audits the throw event, last view, owner and the observed
+  [projectile's initial velocity](https://docs.cssharp.dev/api/CounterStrikeSharp.API.Core.CBaseCSGrenadeProjectile.html).
+  A turn after commitment, missed tick, late event, or a native path that ignores suppression
+  may still be recorded as an anomaly. A zero with no throws proves nothing.
+
+The runtime requires `sv_lan 1`, `game_type 0`, `game_mode 1` and the release's
+`botcontroller:api`. A missing API disables runtime decisions (packaged profile changes
+still apply). It ignores humans, controlled bots, locked and replay slots. Aim, buy, reveal
+and grenade components that conflict with practice are disabled only in the selected copy.
+Use a fresh, isolated practice directory. Do not install on top of V1 or on your normal game.
 
 ## Build locally
 
@@ -39,11 +73,12 @@ To reproduce the CPU checks, run from this directory with the standard Windows a
 ```sh
 python build_plugin.py path/to/v1.4.7.zip path/to/v1.4.10.zip
 dotnet run -c Release --project tests/PolicyTests.csproj
+dotnet run -c Release --project host-smoke/HostSmoke.csproj
 dotnet run -c Release --project binary-audit/BinaryAudit.csproj -- . path/to/v1.4.7.zip path/to/v1.4.10.zip
 python tests/packaging.py path/to/v1.4.7.zip path/to/v1.4.10.zip
 ```
 
-The tests distinguish policy simulation, compiled API use (metadata inspection) and the actual check/apply/status/restore/build entry points against both release ZIPs. Online play, Windows loading and a real map are **not** tested by these suites. Neither an in-game C+ rating nor a win-rate improvement is established.
+The tests distinguish policy simulation, the real plugin's callbacks against a simulated host (not a game), compiled API use (metadata inspection) and the actual check/apply/status/restore/build entry points against both release ZIPs. Online play, Windows loading and a real map are **not** tested by these suites. Neither an in-game C+ rating nor a win-rate improvement is established.
 
 For a manual test, start **private LAN competitive** practice and run `fp_status` in the server console. Confirm `private=True api=True armed=True` with uncontrolled bots. Compare the fraction of empty-site samples after planting, first-shot delay on a visible target, and shots during a veto. For grenade auditing, compare throw events with matched projectiles from the same bot; check unmatched events, unresolved owners and pending counts before treating a zero as success. Test human takeover and map changes too. Geometry and play feel need a real session.
 

@@ -33,9 +33,9 @@ ammo_grenade_limit_total 4
 ammo_grenade_limit_flashbang 2
 // No infinite inventory, aim assist, synthetic projectiles or custom world reveals.
 """
-FIXED=dict(aimfocusdecay="0.45",aimfocusoffsetscale="0.48",aimfocusinterval="0.15",
-    lookanglemaxaccelnormal="1350",lookanglestiffnessnormal="115",lookangledampingnormal="37",
-    lookanglemaxaccelattacking="1100",lookanglestiffnessattacking="115",lookangledampingattacking="37")
+FIXED=dict(aimfocusdecay="0.45",aimfocusoffsetscale="0.54",aimfocusinterval="0.18",
+    lookanglemaxaccelnormal="1325",lookanglestiffnessnormal="108",lookangledampingnormal="24",
+    lookanglemaxaccelattacking="1080",lookanglestiffnessattacking="92",lookangledampingattacking="23")
 LINE=re.compile(rb"^([ \t]*)([A-Za-z]+)([ \t]*=[ \t]*)([^\r\n/ \t]+)(.*)$",re.DOTALL)
 def digest(b):return hashlib.sha256(b).hexdigest()
 def require(ok,msg):

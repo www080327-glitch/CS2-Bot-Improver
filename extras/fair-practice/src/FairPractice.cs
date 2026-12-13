@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT. Server plugin for local/private, conventional competitive CS2.
-// Only suppresses/holds inputs of engine NPCs; never synthesizes aim, shots, projectiles or items.
+// Only slows or withholds native engine NPC actions; never synthesizes aim, shots, projectiles or items.
 using BotControllerApi;
 using CounterStrikeSharp.API;
 using CounterStrikeSharp.API.Core;
@@ -12,18 +12,24 @@ namespace FairPracticeServer;
 public sealed class FairPracticePlugin : BasePlugin
 {
     public override string ModuleName => "FairPractice";
-    public override string ModuleVersion => "0.1.0";
+    public override string ModuleVersion => "0.2.0";
     public override string ModuleAuthor => "FairPractice contributors";
 
     sealed class BotData
     {
         public uint Pawn;
         public SightGate Sight = new();
+        public readonly TurnBrake Turn = new();
+        public readonly Traffic Traffic = new();
+        public readonly DrawGate Draw = new();
+        public readonly BurstRhythm Rhythm = new();
+        public uint FullAuto;
+        public bool Moving, Yielding;
+        public float LastPitch, LastViewAt = -1;
         public long ShotToken, BrakeToken;
         public ulong VetoMask;
-        public float DamageUntil, LastGearT = -20, BrakeSince, RoamUntil, FootAt = -99, Fwd, Left;
+        public float DamageUntil, BrakeSince, RoamUntil, FootAt = -99, Fwd, Left;
         public P3? Foot;
-        public Nade LastGear;
         public float LastAngle;
         public P3 LastPos;
         public int Team;
@@ -38,11 +44,16 @@ public sealed class FairPracticePlugin : BasePlugin
     readonly List<float> firstShots = new();
     readonly ThrowAudit audit = new();
     int unknownThrower, siteSamples, emptySite, epoch;
+    int rateCuts, oddRates, burstRests, longestBurst, yields, equipHolds, noDraw, badFocus, lateAnomalies;
+    int reverseProjectiles, offAxisProjectiles, speedUnknown, observedProjectiles, fastTicks, viewSamples;
+    readonly int[] observedRates = new int[101]; // 10 degrees/s bins, final bin >= 1000
+    readonly Dictionary<ThrowState,int> utilityTicks = new();
+    float worstRate;
     int rnd, shots, headKills, kills, vetoLeaks, throws, unpaired, brakes, takes, missedApi;
     float nextSelect, highestTurn, lastPlant = -1;
     bool wasArmed;
     static bool Valid(CCSPlayerController? p) => p != null && p.IsValid && p.PawnIsAlive && !p.IsHLTV;
-    static bool Bot(CCSPlayerController? p) => Valid(p) && p!.IsBot && !p.HasBeenControlledByPlayerThisRound;
+    static bool Bot(CCSPlayerController? p) => Valid(p) && p!.IsBot && !p.HasBeenControlledByPlayerThisRound && !p.ControllingBot;
     static bool PrivateCompetitive() => ConVar.Find("sv_lan")?.GetPrimitiveValue<bool>() == true && ConVar.Find("game_type")?.GetPrimitiveValue<int>() == 0 && ConVar.Find("game_mode")?.GetPrimitiveValue<int>() == 1;
     static P3 Pos(Vector v) => new(v.X, v.Y, v.Z);
     static float Time => Server.CurrentTime;
@@ -54,8 +65,15 @@ public sealed class FairPracticePlugin : BasePlugin
         if (w == null || a == null || !a.IsValid)
             return ("", false, null);
         uint id = w.ActiveWeapon.Raw;
-        return (a.DesignerName, w.MyWeapons.Any(h => h.Raw == id), a);
+        return (a.DesignerName, id is not (0 or uint.MaxValue) && w.MyWeapons.Any(h => h.Raw == id)
+            && a.OwnerEntity.Raw == pawn.EntityHandle.Raw, a);
     }
+
+    static bool Committed(CBaseCSGrenade grenade) =>
+        grenade.PinPulled || grenade.JustPulledPin || grenade.ThrowTime > 0 || grenade.ThrowAnimating;
+
+    bool ExternallyControlled(int slot) => api == null || api.IsLocked(slot, LockKind.All)
+        || api.IsLocked(slot, LockKind.Aim) || api.IsLocked(slot, LockKind.Weapon) || api.IsReplaying(slot);
 
     public override void Load(bool hotReload)
     {
@@ -72,6 +90,10 @@ public sealed class FairPracticePlugin : BasePlugin
             var ix = (int)e.Index;
             uint handle = e.EntityHandle.Raw;
             int ep = epoch;
+            // Capture the last view before the next frame, not a potentially recycled pawn.
+            var heading = new Dictionary<uint, (float LastAngle, float LastPitch, float LastViewAt)>();
+            foreach (var b in bots.Values)
+                heading[b.Pawn] = (b.LastAngle, b.LastPitch, b.LastViewAt);
             Server.NextFrame(() =>
             {
                 if (!wasArmed || epoch != ep)
@@ -90,8 +112,23 @@ public sealed class FairPracticePlugin : BasePlugin
                     return;
                 }
 
-                if (bots.Values.Any(b => b.Pawn == pawn))
-                    audit.Note(pawn, kind, Time, true);
+                if (!bots.Values.Any(b => b.Pawn == pawn))
+                    return;
+                audit.Note(pawn, kind, Time, true);
+                var v = Pos(pr.InitialVelocity);
+                if (!heading.TryGetValue(pawn, out var view) || Time - view.LastViewAt > .12f
+                    || !float.IsFinite(v.X + v.Y + v.Z + view.LastAngle + view.LastPitch)
+                    || v.Dist2D(default) < 1)
+                {
+                    speedUnknown++;
+                    return;
+                }
+                observedProjectiles++;
+                float y = view.LastAngle * MathF.PI / 180;
+                if (v.X * MathF.Cos(y) + v.Y * MathF.Sin(y) < 0)
+                    reverseProjectiles++;
+                if (!DrawGate.InCone(view.LastAngle, view.LastPitch, v))
+                    offAxisProjectiles++;
             });
         });
         RegisterListener<Listeners.OnMapStart>(_ => ResetAll());
@@ -162,6 +199,27 @@ public sealed class FairPracticePlugin : BasePlugin
                 Forget(p.Slot);
             return HookResult.Continue;
         });
+        // Cover switches between ticks. An item_equip notice alone is never evidence of
+        // ownership or of a completed switch; only the active physical item can earn that.
+        RegisterEventHandler<EventItemEquip>((e, i) =>
+        {
+            if (!wasArmed || !PrivateCompetitive() || !Bot(e.Userid) || Gear.Kind(e.Item) == Nade.None
+                || !bots.TryGetValue(e.Userid!.Slot, out var s) || ExternallyControlled(e.Userid.Slot))
+                return HookResult.Continue;
+            var pawn = e.Userid.PlayerPawn.Value;
+            if (pawn == null || pawn.EntityHandle.Raw != s.Pawn)
+                return HookResult.Continue;
+            var (name, _, active) = Weapon(pawn);
+            if (active != null && Gear.Kind(name) != Nade.None && Committed(active.As<CBaseCSGrenade>()))
+                return HookResult.Continue;
+            s.Draw.Clear();
+            s.Rhythm.Clear();
+            s.FullAuto = 0;
+            Mask(e.Userid.Slot, s, (ulong)(PlayerButtons.Attack | PlayerButtons.Attack2));
+            if (s.ShotToken > 0)
+                equipHolds++;
+            return HookResult.Continue;
+        }, HookMode.Pre);
         RegisterEventHandler<EventGrenadeThrown>((e, i) =>
         {
             if (!wasArmed || !Bot(e.Userid) || !bots.TryGetValue(e.Userid!.Slot, out var s))
@@ -171,10 +229,17 @@ public sealed class FairPracticePlugin : BasePlugin
                 return HookResult.Continue;
             audit.Note(s.Pawn, k, Time, false);
             throws++;
-            if (s.LastGear != k || Time - s.LastGearT > 1f)
+            var pawn = e.Userid.PlayerPawn.Value;
+            if (pawn == null || pawn.EntityHandle.Raw != s.Pawn)
                 unpaired++;
+            else
+            {
+                var (name, owned, active) = Weapon(pawn);
+                if (!s.Draw.Consume(Time, active?.EntityHandle.Raw ?? 0, k, owned && Gear.Kind(name) == k,
+                    pawn.EyeAngles.Y, pawn.EyeAngles.X))
+                    unpaired++;
+            }
             utility.Confirm(s.Team, k, s.LastPos, s.LastAngle, Time);
-            s.LastGear = Nade.None;
             return HookResult.Continue;
         });
         RegisterEventHandler<EventWeaponFire>((e, i) =>
@@ -185,6 +250,13 @@ public sealed class FairPracticePlugin : BasePlugin
             if (!Gear.IsGun(weapon))
                 return HookResult.Continue;
             shots++;
+            if (s.FullAuto != 0 && e.Userid.PlayerPawn.Value is { } owner && owner.EntityHandle.Raw == s.Pawn
+                && owner.WeaponServices?.ActiveWeapon.Raw == s.FullAuto)
+            {
+                if (s.Rhythm.Shot(s.FullAuto, Time, s.Moving, Random.Shared.NextSingle(), Random.Shared.NextSingle()))
+                    burstRests++;
+                longestBurst = Math.Max(longestBurst, s.Rhythm.Run);
+            }
             if (s.ShotToken > 0)
                 vetoLeaks++;
             if (s.Sight.Seen && shotsSeen.Add(e.Userid!.Slot))
@@ -219,8 +291,18 @@ public sealed class FairPracticePlugin : BasePlugin
     {
         var a = firstShots.Order().ToArray();
         string pct(double f) => a.Length > 0 ? a[(int)Math.Ceiling(f * (a.Length - 1))].ToString("F0") : "n/a";
-        var line = $"[FairPractice] round={rnd} private={PrivateCompetitive()} api={(api != null)} armed={wasArmed} anchors=[{string.Join(",", site.Anchors.Keys)}] brakes={brakes} gunshots={shots} shotsWhileVeto={vetoLeaks} botEnemyKills={kills} headKills={headKills} firstShotVisible_n={a.Length} firstShot_ms_min/p50/p95={pct(0)}/{pct(.5)}/{pct(.95)} maxObservedYawTick={highestTurn:F1} nativeThrows={throws} throwsWithoutRecentOwnedGear={unpaired} pairedProjectiles={audit.Pairs} unmatchedBotProjectile={audit.OrphanProjectiles} unmatchedThrowEvent={audit.OrphanEvents} pendingAudit={audit.Pending} unknownThrower={unknownThrower} emptySiteSamples={emptySite}/{siteSamples} takeoverResets={takes} apiFailures={missedApi}";
+        var line = $"[FairPractice] round={rnd} private={PrivateCompetitive()} api={(api != null)} armed={wasArmed} anchors=[{string.Join(",", site.Anchors.Keys)}] brakes={brakes} gunshots={shots} shotsWhileVeto={vetoLeaks} botEnemyKills={kills} headKills={headKills} firstShotVisible_n={a.Length} firstShot_ms_min/p50/p95={pct(0)}/{pct(.5)}/{pct(.95)} maxObservedYawTick={highestTurn:F1} nativeThrows={throws} pairedProjectiles={audit.Pairs} unmatchedBotProjectile={audit.OrphanProjectiles} unmatchedThrowEvent={audit.OrphanEvents} pendingAudit={audit.Pending} unknownThrower={unknownThrower} emptySiteSamples={emptySite}/{siteSamples} takeoverResets={takes} apiFailures={missedApi}";
         Server.PrintToConsole(line);
+        int sum = 0, p95 = 0;
+        for (; p95 < observedRates.Length - 1; p95++)
+        {
+            sum += observedRates[p95];
+            if (sum >= viewSamples * .95)
+                break;
+        }
+        var bins = string.Join(",", utilityTicks.OrderBy(x => x.Key).Select(x => $"{x.Key}:{x.Value}"));
+        Server.PrintToConsole($"[FairPractice] v={ModuleVersion} bots={bots.Count} turnCuts={rateCuts} invalidRates={oddRates} observedView_n={viewSamples} p95_deg_s_bin={p95 * 10} max_deg_s={worstRate:F0} jumpsOver45={fastTicks} fullAutoPauses={burstRests} maxAutoRun={longestBurst} trafficYields={yields}");
+        Server.PrintToConsole($"[FairPractice] gearTicks=[{bins}] equipHolds={equipHolds} drawWait={noDraw} noFacing={badFocus} lateAnomalies={lateAnomalies} throwsWithoutFreshProof={unpaired} flight_n={observedProjectiles} backwards={reverseProjectiles} offAxis={offAxisProjectiles} unknownFlight={speedUnknown}");
     }
 
     void Forget(int slot)
@@ -250,7 +332,11 @@ public sealed class FairPracticePlugin : BasePlugin
         firstShots.Clear();
         nextSelect = 0;
         shots = headKills = kills = vetoLeaks = throws = unpaired = brakes = takes = missedApi = 0;
-        highestTurn = 0;
+        rateCuts = oddRates = burstRests = longestBurst = yields = equipHolds = noDraw = badFocus = lateAnomalies = 0;
+        reverseProjectiles = offAxisProjectiles = speedUnknown = observedProjectiles = fastTicks = viewSamples = 0;
+        Array.Clear(observedRates);
+        utilityTicks.Clear();
+        highestTurn = worstRate = 0;
         wasArmed = false;
     }
 
@@ -353,10 +439,13 @@ public sealed class FairPracticePlugin : BasePlugin
             var paw = p.PlayerPawn.Value;
             if (paw?.AbsOrigin is not { } v)
                 continue;
-            byTeam[p.TeamNum].Add(new(p.Slot, Pos(v), Bot(p)));
+            bool carrier = p.TeamNum == 2 && lastPlant < 0
+                && paw.WeaponServices?.MyWeapons.Any(h => h.Value is { IsValid: true, DesignerName: "weapon_c4" }) == true;
+            byTeam[p.TeamNum].Add(new(p.Slot, Pos(v), Bot(p), Pos(paw.AbsVelocity),
+                carrier || paw.IsDefusing || paw.IsGrabbingHostage || paw.BlockingUseActionInProgress != CSPlayerBlockingUseAction_t.k_CSPlayerBlockingUseAction_None));
             // Concealed enemy state is not a site signal. The T side only knows its own
             // carrier is in the plant zone. A short grace expires if the carrier leaves.
-            if (p.TeamNum == 2 && lastPlant < 0 && paw.InBombZone && paw.WeaponServices?.MyWeapons.Any(h => h.Value is { IsValid: true, DesignerName: "weapon_c4" }) == true)
+            if (carrier && paw.InBombZone)
                 site.Start(Pos(v), t, 1.25f, false);
         }
 
@@ -393,20 +482,53 @@ public sealed class FairPracticePlugin : BasePlugin
                 };
             }
 
-            if (api.IsLocked(slot, LockKind.All) || api.IsLocked(slot, LockKind.Aim) || api.IsReplaying(slot))
+            if (ExternallyControlled(slot))
             {
                 Forget(slot);
                 continue;
             }
 
             var own = Pos(pos);
-            float yaw = pawn.EyeAngles.Y;
+            float yaw = pawn.EyeAngles.Y, pitch = pawn.EyeAngles.X;
+            if (s.Team != 0 && s.Team != p.TeamNum)
+            {
+                Forget(slot);
+                continue;
+            }
+            float elapsed = t - s.LastViewAt;
+            if (s.LastViewAt >= 0 && elapsed > 0 && elapsed < .12f)
+            {
+                float dy = Ang.Delta(yaw, s.LastAngle), dp = pitch - s.LastPitch;
+                float angle = MathF.Sqrt(dy * dy + dp * dp);
+                float rate = angle / elapsed;
+                if (float.IsFinite(rate))
+                {
+                    observedRates[(int)MathF.Min(100, rate / 10)]++;
+                    worstRate = Math.Max(worstRate, rate);
+                    viewSamples++;
+                    if (angle > 45)
+                        fastTicks++;
+                }
+            }
             s.Team = p.TeamNum;
             s.LastPos = own;
             s.LastAngle = yaw;
-            var(w, owned, active) = Weapon(pawn);
+            s.LastPitch = pitch;
+            s.LastViewAt = t;
+            var (w, owned, active) = Weapon(pawn);
             var k = Gear.Kind(w);
             bool see = native.IsEnemyVisible && pawn.BlindUntilTime <= t;
+            // Apply a scalar brake only to stock AI rates, never to camera, punch or target.
+            var pace = k != Nade.None ? Pace.Utility : see ? Pace.Engaged : Pace.Roam;
+            var motion = s.Turn.Step(t, Server.TickInterval, native.LookYawVel, native.LookPitchVel, pace);
+            if (motion.Reduced)
+            {
+                native.LookYawVel = motion.YawRate;
+                native.LookPitchVel = motion.PitchRate;
+                rateCuts++;
+            }
+            if (!motion.Valid)
+                oddRates++;
             uint target = see ? native.Enemy.Raw : 0;
             if (target == uint.MaxValue)
                 target = 0;
@@ -415,28 +537,62 @@ public sealed class FairPracticePlugin : BasePlugin
             if (!see || s.Sight.AcquiredAt != previousAcquire)
                 shotsSeen.Remove(slot);
             highestTurn = Math.Max(highestTurn, s.Sight.LastTurn);
-            bool hazard = s.DamageUntil > t || fire.Any(f => MathF.Abs(f.pos.Z - own.Z) < 110 && f.pos.Dist2D(own) < 260) || pawn.MoveType == MoveType_t.MOVETYPE_LADDER || pawn.GroundEntity is not { IsValid: true };
+            int mineIndex = byTeam[s.Team].FindIndex(m => m.Slot == slot);
+            if (mineIndex < 0)
+            {
+                Forget(slot);
+                continue;
+            }
+            var mate = byTeam[s.Team][mineIndex];
+            bool hazard = s.DamageUntil > t || fire.Any(f => MathF.Abs(f.pos.Z - own.Z) < 110 && f.pos.Dist2D(own) < 260)
+                || pawn.MoveType == MoveType_t.MOVETYPE_LADDER || pawn.GroundEntity is not { IsValid: true }
+                || native.IsStuck || native.IsAvoidingGrenade.Timestamp > t || native.IsOpeningDoor || mate.Priority
+                || k != Nade.None || w == "weapon_c4" || !float.IsFinite(yaw);
             ulong buttons = 0;
-            if (owned && Gear.IsGun(w) && veto)
+            bool gun = Gear.IsGun(w);
+            s.Moving = mate.Vel.Dist2D(default) > 110;
+            uint automatic = 0;
+            if (owned && gun && active != null)
+            {
+                var cs = active.As<CCSWeaponBase>();
+                if (!cs.InReload && cs.VData?.IsFullAuto == true)
+                    automatic = active.EntityHandle.Raw;
+            }
+            if (automatic == 0 || automatic != s.FullAuto)
+                s.Rhythm.Clear();
+            s.FullAuto = automatic;
+            if (gun && (!owned || !motion.Valid || veto || s.Rhythm.Resting(automatic, t)))
             {
                 buttons = (ulong)PlayerButtons.Attack;
                 if (Gear.HasAlternateFire(w))
                     buttons |= (ulong)PlayerButtons.Attack2;
             }
 
-            if (!owned && k != Nade.None)
-                buttons = (ulong)(PlayerButtons.Attack | PlayerButtons.Attack2);
-            if (owned && k != Nade.None && active != null)
+            var state = ThrowState.Idle;
+            if (k == Nade.None || active == null)
+                s.Draw.Clear();
+            else
             {
-                s.LastGear = k;
-                s.LastGearT = t;
                 var g = active.As<CBaseCSGrenade>();
-                bool primed = g.PinPulled || g.ThrowTime > 0;
-                if (utility.Veto(s.Team, slot, own, yaw, k, owned, primed, t, byTeam[s.Team]))
+                bool committed = Committed(g);
+                bool previousBad = s.Draw.BadCommit;
+                state = s.Draw.Observe(new(t, active.EntityHandle.Raw, k, owned, g.IsHeldByPlayer,
+                    committed, yaw, pitch, Pos(native.EyePosition), Pos(native.LookAtSpot),
+                    native.LookAtSpotTimestamp, native.LookAtSpotDuration));
+                utilityTicks[state] = utilityTicks.GetValueOrDefault(state) + 1;
+                if (state is ThrowState.Missing or ThrowState.Drawing)
+                    noDraw++;
+                if (state is ThrowState.NoIntent or ThrowState.FacingAway or ThrowState.Turning)
+                    badFocus++;
+                if (!previousBad && s.Draw.BadCommit)
+                    lateAnomalies++;
+                if (!committed && (state != ThrowState.Eligible || !motion.Valid || pawn.BlindUntilTime > t
+                    || utility.Veto(s.Team, slot, own, yaw, k, owned, false, t, byTeam[s.Team])))
                     buttons = (ulong)(PlayerButtons.Attack | PlayerButtons.Attack2);
             }
 
             Mask(slot, s, buttons);
+            s.Draw.Allow(state, buttons == 0 && s.ShotToken == 0);
             if (s.Team == 2 && site.SaveFootstep(slot, own) && !hazard)
             {
                 s.Foot = own;
@@ -445,18 +601,22 @@ public sealed class FairPracticePlugin : BasePlugin
 
             // Seeing a CT is NOT a release condition: an anchor may shoot, strafe, back
             // off or use real utility on site without following a chase out of the site.
-            bool brake = p.TeamNum == 2 && site.Brake(slot, own, Pos(pawn.AbsVelocity), hazard || w == "weapon_c4" || t < s.RoamUntil, s.BrakeToken > 0);
+            bool brake = p.TeamNum == 2 && site.Brake(slot, own, mate.Vel, hazard || t < s.RoamUntil,
+                s.BrakeToken > 0 && !s.Yielding);
             var move = SiteSquad.WalkBack(own, s.Foot, t - s.FootAt, yaw);
-            // If standing still rather than backtracking, allow a short native path probe
-            // while still inside the outer buffer. Damage, floor changes and C4 escape
-            // always release immediately; no view, shooting or equipment lock is used.
-            if (brake && move == (0, 0) && s.BrakeToken > 0 && t - s.BrakeSince > 1.6f && site.Center is P3 cc && own.Dist2D(cc) < SiteSquad.Edge + 25)
+            // Bound a continuous hold; periodically let native pathfinding advance.
+            // Damage, floor changes and the escape timer always release immediately.
+            if (brake && s.BrakeToken > 0 && t - s.BrakeSince > 1.25f)
             {
                 brake = false;
-                s.RoamUntil = t + .045f;
+                s.RoamUntil = t + .16f;
             }
-
-            Brake(slot, s, brake, t, move);
+            bool yielding = s.Traffic.Wait(mate, t, hazard || brake || see || t < s.RoamUntil
+                || lastPlant >= 0 && site.Center == null, byTeam[s.Team]);
+            if (yielding && !s.Yielding)
+                yields++;
+            s.Yielding = yielding;
+            Brake(slot, s, brake || yielding, t, yielding ? (0, 0) : move);
         }
     }
 }

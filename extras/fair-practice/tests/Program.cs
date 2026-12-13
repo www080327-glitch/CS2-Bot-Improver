@@ -174,3 +174,137 @@ Console.WriteLine("site chase max distance=" + furthest.ToString("F1") + " (simu
 Console.WriteLine("policy assertions=" + passed);
 Console.WriteLine(string.Join(Environment.NewLine, timings));
 Console.WriteLine($"10k sampled delay ms: min={samples[0] * 1000:F1} p50={samples[5000] * 1000:F1} p95={samples[9500] * 1000:F1} max={samples[^1] * 1000:F1}");
+
+// V2: bounded, direction-preserving velocity cuts, including diagonal and reversal.
+foreach (int hz in new[] { 32, 64, 128 })
+{
+    float tick = 1f / hz;
+    foreach (var pace in Enum.GetValues<Pace>())
+    {
+        var limiter = new TurnBrake();
+        float max = 0;
+        for (int i = 0; i < hz * 2; i++)
+        {
+            var v = limiter.Step(10 + i * tick, tick, 960, -720, pace);
+            float speed = MathF.Sqrt(v.YawRate * v.YawRate + v.PitchRate * v.PitchRate);
+            CheckNoOutput(v.Valid && v.Reduced && speed <= TurnBrake.Limit(pace) + .0001f);
+            CheckNoOutput(v.YawRate > 0 && Math.Abs(v.PitchRate / v.YawRate + .75f) < .00001f);
+            max = Math.Max(speed, max);
+        }
+        Check(Math.Abs(max - TurnBrake.Limit(pace)) < .001, $"{hz}Hz {pace}: combined angular velocity reaches, never exceeds {max:F0} without steering");
+        var reversed = limiter.Step(12, tick, -960, 720, pace);
+        Check(reversed.YawRate < 0 && Math.Abs(reversed.YawRate) <= 1450 * tick, $"{hz}Hz {pace}: reversal restarts acceleration");
+        var stopped = limiter.Step(12 + tick, tick, 0, 0, pace);
+        CheckNoOutput(!stopped.Reduced && stopped.YawRate == 0 && stopped.PitchRate == 0);
+    }
+}
+var turns = new TurnBrake();
+var random = new Random(813);
+for (int i = 0; i < 100000; i++)
+{
+    float a = 8e3f * random.NextSingle() - 4e3f, b = 8e3f * random.NextSingle() - 4e3f;
+    var pace = (Pace)(i % 3);
+    var v = turns.Step(i / 64f, 1f / 64f, a, b, pace);
+    float n = MathF.Sqrt(v.YawRate * v.YawRate + v.PitchRate * v.PitchRate);
+    CheckNoOutput(v.Valid && n <= TurnBrake.Limit(pace) + .0001f && Math.Abs(v.YawRate) <= Math.Abs(a) && Math.Abs(v.PitchRate) <= Math.Abs(b));
+    CheckNoOutput(v.YawRate * a >= 0 && v.PitchRate * b >= 0 && Math.Abs(v.YawRate * b - v.PitchRate * a) < .26f);
+}
+Check(true, "100,000 deterministic rate samples: no added speed, no redirected motion");
+Check(!turns.Step(1, .01f, float.NaN, 0, Pace.Roam).Valid, "invalid turn is not written to NPC");
+var soft = turns.Step(4, .01f, 1, -2, Pace.Roam);
+Check(!soft.Reduced && soft.YawRate == 1 && soft.PitchRate == -2, "slow native motion unaffected");
+
+foreach (bool moving in new[] { true, false })
+{
+    int lo = 99, hi = 0;
+    for (int j = 0; j <= 100; j++)
+    {
+        var rhythm = new BurstRhythm();
+        int n = 0;
+        while (n++ < 10 && !rhythm.Shot(8, n * .06f, moving, j / 100f, j / 100f)) { }
+        CheckNoOutput(rhythm.Resting(8, n * .06f + .165f) && !rhythm.Resting(9, n * .06f));
+        CheckNoOutput(!rhythm.Resting(8, n * .06f + .301f));
+        CheckNoOutput(!rhythm.Shot(8, n * .06f + .301f, moving, 0, 0) && rhythm.Run == 1);
+        lo = Math.Min(n, lo); hi = Math.Max(n, hi);
+    }
+    Check(lo == (moving ? 3 : 4) && hi == (moving ? 5 : 8), $"native event cadence moving={moving}: runs {lo}..{hi}; item-specific bounded pauses");
+}
+var burst = new BurstRhythm();
+burst.Shot(33, 1, true, 0, 0);
+burst.Shot(33, 1.1f, true, 0, 0);
+Check(!burst.Shot(33, 1.5f, true, 0, 0) && burst.Run == 1, "already paused native burst starts afresh");
+burst.Clear();
+Check(!burst.Resting(33, 1.5f) && burst.Run == 0, "reload, round reset or swap clears burst state");
+
+ThrowFrame Frame(int n) => new(10 + n / 64f, 501, Nade.Flash, true, true, false, 0, 0,
+    new P3(0, 0, 64), new P3(300, 0, 64), 10, 3);
+var draw = new DrawGate();
+var states = new List<ThrowState>();
+for (int i = 0; i < 40; i++)
+{
+    var v = draw.Observe(Frame(i));
+    draw.Allow(v, true);
+    states.Add(v);
+}
+Check(states[0] == ThrowState.Drawing && states[24] == ThrowState.Drawing && states[25] == ThrowState.Waiting && states.IndexOf(ThrowState.Eligible) == 33, "real same-item draw then continuous settled interval before native eligibility");
+Check(draw.Observe(Frame(40) with { Committed = true }) == ThrowState.Committed && !draw.BadCommit, "already primed: no late Attack cancellation");
+Check(draw.Consume(Frame(40).Time, 501, Nade.Flash, true, 0, 0) && !draw.Consume(Frame(40).Time, 501, Nade.Flash, true, 0, 0), "one native release cannot acquire two fresh receipts");
+Check(draw.Observe(Frame(41) with { Committed = true }) == ThrowState.Committed && !draw.BadCommit, "post-release animation does not invent another anomaly");
+Check(draw.Observe(Frame(42)) == ThrowState.Drawing, "second item of same kind still needs a new complete draw");
+foreach (var (label, frame, expected) in new (string, ThrowFrame, ThrowState)[]
+{
+    ("backwards", Frame(0) with { Yaw = 180 }, ThrowState.FacingAway),
+    ("sideways", Frame(0) with { Yaw = 90 }, ThrowState.FacingAway),
+    ("pitch mismatch", Frame(0) with { Pitch = 75 }, ThrowState.FacingAway),
+    ("missing active owner", Frame(0) with { Owned = false }, ThrowState.Missing),
+    ("not in hand", Frame(0) with { Held = false }, ThrowState.Missing),
+    ("invalid handle", Frame(0) with { Item = uint.MaxValue }, ThrowState.Missing),
+    ("no focus", Frame(0) with { Focus = default }, ThrowState.NoIntent),
+    ("stale focus", Frame(0) with { FocusSince = 2 }, ThrowState.NoIntent),
+    ("future focus", Frame(0) with { FocusSince = 11 }, ThrowState.NoIntent),
+    ("NaN focus", Frame(0) with { Focus = new(float.NaN, 0, 0) }, ThrowState.NoIntent),
+})
+{
+    draw.Clear();
+    var state = ThrowState.Idle;
+    for (int i = 0; i < 50; i++)
+    {
+        state = draw.Observe(frame with { Time = Frame(i).Time });
+        CheckNoOutput(state != ThrowState.Eligible);
+    }
+    Check(state == expected, $"50 ticks {label} vetoed before pin");
+}
+DrawGate Ready()
+{
+    var x = new DrawGate();
+    for (int i = 0; i < 48; i++)
+        x.Allow(x.Observe(Frame(i)), true);
+    return x;
+}
+Check(Ready().Observe(Frame(48) with { Item = 502 }) == ThrowState.Drawing, "same kind different handle resets switch proof");
+Check(Ready().Observe(Frame(48) with { Yaw = 15 }) == ThrowState.Turning, "sharp motion inside the cone also resets settlement");
+Check(Ready().Observe(Frame(48) with { Yaw = -179 }) == ThrowState.FacingAway, "last-tick pre-pin reversal closes both buttons");
+Check(Ready().Observe(Frame(48) with { Owned = false }) == ThrowState.Missing, "last-tick inventory removal invalidates proof");
+Check(Ready().Observe(Frame(63)) == ThrowState.Drawing, "missing tick interval cannot count as steady");
+Check(Ready().Observe(Frame(20)) == ThrowState.Drawing, "time rollback invalidates switch");
+var late = Ready();
+Check(late.Observe(Frame(48) with { Yaw = 175, Committed = true }) == ThrowState.Committed && late.BadCommit && !late.Consume(Frame(48).Time, 501, Nade.Flash, true, 175, 0), "late reversal reported without injecting or forcing a release");
+Check(!Ready().Consume(Frame(48).Time, 501, Nade.Flash, true, 180, 0) && !Ready().Consume(Frame(48).Time, 502, Nade.Flash, true, 0, 0) && !Ready().Consume(Frame(48).Time, 501, Nade.Flash, false, 0, 0), "release requires last-tick direction, exact active entity and ownership");
+Check(DrawGate.InCone(-179, 0, new(-100, 1, 0)) && !DrawGate.InCone(0, 0, new(-1, 0, 0)) && !DrawGate.InCone(0, 0, default), "native heading wraps cleanly and rejects reverse or zero vector");
+var rear = new Mate(1, default, true, new(190, 0, 0));
+var front = new Mate(2, new(61, 0, 0), true, new(70, 0, 0));
+var traffic = new Traffic();
+Check(traffic.Wait(rear, 0, false, [front]) && !new Traffic().Wait(front, 0, false, [rear]), "rear slows, lead bot still advances");
+Check(traffic.Wait(rear, .1f, false, [front]) && !traffic.Wait(rear, .21f, false, [front]) && !traffic.Wait(rear, .36f, false, [front]), "brief yield releases and native navigation gets cooldown");
+Check(!new Traffic().Wait(rear, 0, false, [front with { Pos = new(61, 0, 90) }]) && !new Traffic().Wait(rear, 0, false, [front with { Pos = new(61, 50, 0) }]), "other floor / clear lane: no stall");
+var opposed = front with { Vel = new(-190, 0, 0) };
+Check(new Traffic().Wait(opposed, 0, false, [rear]) && !new Traffic().Wait(rear, 0, false, [opposed]), "head-on NPC pair has exactly one yielding side");
+Check(new Traffic().Wait(rear, 0, false, [opposed with { Bot = false }]) && !new Traffic().Wait(rear with { Bot = false }, 0, false, [front]), "human has priority and cannot be controlled");
+Check(!new Traffic().Wait(rear with { Priority = true }, 0, false, [front]), "objective runner has right of way");
+var release = new Traffic();
+Check(release.Wait(rear, 0, false, [front]) && !release.Wait(rear, .02f, true, [front]), "hazard or combat cancels existing yield immediately");
+var priority = new SiteSquad();
+priority.Start(default, 0, 1.25f, false);
+priority.SelectAnchors(0, [rear with { Priority = true }, front]);
+Check(!priority.Anchors.ContainsKey(rear.Slot) && priority.Anchors.ContainsKey(front.Slot), "pre-plant carrier never drafted to hold");
+Console.WriteLine("V2 cumulative policy assertions=" + passed);
