@@ -1,7 +1,9 @@
 {
   "v1.4.10": {
     "files": {
+      "addons/BotController/config.json": "ace157d1eb32364eb38006d468506e6879c7d4a229305c4e17241abe26624881",
       "addons/counterstrikesharp/api/CounterStrikeSharp.API.dll": "a4e1982d2e130cfdd81c1a9562c016d65b2ce87c71611a7ee3bbd578d1af038e",
+      "addons/counterstrikesharp/configs/core.json": "b8cedd51455561c5ae72716adf55b651722406f3a82e13a2db0441c5aa449fb5",
       "addons/counterstrikesharp/plugins/BotAI/BotAI.dll": "254ffbf27470e0cd4971fe0c57d94732ce467ac6c03c76b43a414527112a5fab",
       "addons/counterstrikesharp/plugins/BotAimImprover/BotAimImprover.dll": "ceb90a88fe0137ef15da14d461ec63627c24ddad08a4987f7491e2c827603ad2",
       "addons/counterstrikesharp/plugins/BotBuy/BotBuy.dll": "a778c841ee82cc7692684bcc46e04b31a5c3bf217a67ddf3585efa8eabb361b5",
@@ -49,6 +51,7 @@
   "v1.4.7": {
     "files": {
       "addons/counterstrikesharp/api/CounterStrikeSharp.API.dll": "6030fb03bd6655ebece823e98deb0b35d39f6ab7bd958e687627136150bbc3db",
+      "addons/counterstrikesharp/configs/core.json": "b8cedd51455561c5ae72716adf55b651722406f3a82e13a2db0441c5aa449fb5",
       "addons/counterstrikesharp/plugins/BotAI/BotAI.dll": "bdd0ad36b55596538ba45eb5671df3344edb5ca9bb4eb3c3c0482f46ad82e7ca",
       "addons/counterstrikesharp/plugins/BotAimImprover/BotAimImprover.dll": "ceb90a88fe0137ef15da14d461ec63627c24ddad08a4987f7491e2c827603ad2",
       "addons/counterstrikesharp/plugins/BotBuy/BotBuy.dll": "ce1d1ba6cfa247cb04b8d1629a81739b0b826184c3e02f990670646142772128",

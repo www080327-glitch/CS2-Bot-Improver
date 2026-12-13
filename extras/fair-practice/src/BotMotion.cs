@@ -30,7 +30,8 @@ public sealed class TurnBrake
             prevY = prevP = 0;
             last = t - tick;
         }
-        float dt = Math.Clamp(t - last, 0, .05f);
+        // An engine stall is not motion credit: no one-frame catch-up jerk.
+        float dt = Math.Clamp(t - last, 0, Math.Min(.05f, tick * 1.25f));
         last = t;
         float along = speed == 0 ? 0 : Math.Max(0, (yawRate * prevY + pitchRate * prevP) / speed);
         float accel = pace switch { Pace.Utility => 940, Pace.Engaged => 1150, _ => 1450 };
@@ -61,6 +62,8 @@ public sealed class BurstRhythm
     {
         if (item == 0 || item == uint.MaxValue || !float.IsFinite(t))
             return false;
+        if (item == handle && t == lastShot)
+            return false; // Duplicate delivery within one simulation frame.
         if (item != handle || t < lastShot || t - lastShot > .31f || (restUntil > 0 && t >= restUntil))
         {
             Clear();
@@ -90,12 +93,15 @@ public sealed class DrawGate
     uint item;
     Nade kind;
     float first, last = -1, steady = -1, yaw, pitch;
-    bool permitted, consumed;
+    bool permitted, consumed, committed;
+    P3 priorFocus;
+    public bool InProgress => committed;
     public bool BadCommit { get; private set; }
     public void Clear()
     {
         last = steady = -1;
-        permitted = consumed = BadCommit = false;
+        permitted = consumed = committed = BadCommit = false;
+        priorFocus = default;
         item = 0;
         kind = Nade.None;
     }
@@ -111,6 +117,12 @@ public sealed class DrawGate
         // A high arc is allowed, a sideways/backwards direction is not.
         return horizontal >= .951f * MathF.Sqrt(d2)
             && horizontal * MathF.Cos(p) - direction.Z * MathF.Sin(p) >= .80f * d;
+    }
+
+    static bool Similar(P3 a, P3 b)
+    {
+        float d = MathF.Sqrt((a.X*a.X + a.Y*a.Y + a.Z*a.Z) * (b.X*b.X + b.Y*b.Y + b.Z*b.Z));
+        return d > 0 && float.IsFinite(d) && a.X*b.X + a.Y*b.Y + a.Z*b.Z >= .990f * d;
     }
 
     public ThrowState Observe(ThrowFrame frame)
@@ -133,23 +145,27 @@ public sealed class DrawGate
         pitch = f.Pitch;
         last = t;
         var delta = new P3(f.Focus.X - f.Eye.X, f.Focus.Y - f.Eye.Y, f.Focus.Z - f.Eye.Z);
-        bool known = float.IsFinite(f.FocusSince) && float.IsFinite(f.FocusDuration) && f.FocusSince > 0
-            && t >= f.FocusSince && t - f.FocusSince <= Math.Clamp(f.FocusDuration, .35f, 4f)
+        bool known = f.FocusDuration > 0 && float.IsFinite(f.FocusSince) && float.IsFinite(f.FocusDuration) && f.FocusSince > 0
+            && t >= f.FocusSince && t - f.FocusSince <= Math.Min(f.FocusDuration, 4f)
             && f.Focus != default && delta.Dist2D(default) >= 8;
         bool facing = known && InCone(yaw, pitch, delta);
+        // Re-aiming across the allowed cone is not the same as settling on one intent.
+        bool changed = priorFocus != default && !Similar(priorFocus, delta);
+        priorFocus = delta;
         if (f.Committed)
         {
+            committed = true;
             // Removing Attack after the pin can itself release the item. Never do that.
             // A late equipment/orientation discontinuity is a failed observation, not a pass.
             if (!consumed)
-                BadCommit |= !same || !permitted || !owned || !facing;
+                BadCommit |= !same || !permitted || !owned || !facing || changed;
             return ThrowState.Committed;
         }
         permitted = false;
         BadCommit = false;
-        if (consumed)
+        if (consumed || committed)
         {
-            consumed = false;
+            consumed = committed = false;
             first = t;
             steady = -1;
         }
@@ -158,7 +174,7 @@ public sealed class DrawGate
             Clear();
             return ThrowState.Missing;
         }
-        if (t - first < DrawSeconds || !facing || !stable)
+        if (t - first < DrawSeconds || !facing || !stable || changed)
             steady = -1;
         else if (steady < 0)
             steady = t;
@@ -168,7 +184,7 @@ public sealed class DrawGate
             return ThrowState.NoIntent;
         if (!facing)
             return ThrowState.FacingAway;
-        if (!stable)
+        if (!stable || changed)
             return ThrowState.Turning;
         if (t - steady < SettleSeconds)
             return ThrowState.Waiting;
@@ -199,19 +215,51 @@ public sealed class DrawGate
 public sealed class Traffic
 {
     float yieldUntil = -1, rethink = -1, last = -1;
+    int blocker = -1;
+    float headingX, headingY, approachSpeed;
+
+    // Predict one short, crossing teammate encounter. Do not infer a future route:
+    // the prediction expires on the next sample if the teammate turns away.
+    static bool Crossing(float x, float y, float ux, float uy, float speed, P3 other)
+    {
+        if (!other.Valid || other.Dist2D(default) < 66 || x * ux + y * uy <= 0
+            || MathF.Abs(other.X * uy - other.Y * ux) < 45)
+            return false;
+        float rx = other.X - speed * ux, ry = other.Y - speed * uy;
+        float t = -(x * rx + y * ry) / (rx * rx + ry * ry);
+        if (!float.IsFinite(t) || t <= 0 || t > .34f)
+            return false;
+        float px = x + t * rx, py = y + t * ry;
+        return px * px + py * py < 31 * 31;
+    }
     public bool Wait(Mate mine, float now, bool release, IReadOnlyList<Mate> mates)
     {
         if (now < last || now - last > .25f)
             yieldUntil = rethink = -1;
         last = now;
-        if (release || mine.Priority || !mine.Bot)
+        if (release || mine.Priority || !mine.Bot || !mine.Pos.Valid || !mine.Vel.Valid || !float.IsFinite(now))
         {
             yieldUntil = -1;
             rethink = now + .22f;
             return false;
         }
         if (now < yieldUntil)
-            return true;
+        {
+            // The prior blocker moved, died, changed floor, or left the lane: no
+            // remaining reason to stop. Do not evaluate using our now-zero velocity.
+            foreach (var m in mates)
+            {
+                if (m.Slot != blocker || !m.Pos.Valid || MathF.Abs(mine.Pos.Z - m.Pos.Z) > 36)
+                    continue;
+                float x = m.Pos.X - mine.Pos.X, y = m.Pos.Y - mine.Pos.Y;
+                float front = x * headingX + y * headingY;
+                if (front is > 0 and < 106 && (MathF.Abs(x * headingY - y * headingX) < 38 ||
+                    Crossing(x, y, headingX, headingY, approachSpeed, m.Vel)))
+                    return true;
+            }
+            yieldUntil = -1;
+            return false;
+        }
         if (now < rethink)
             return false;
         float speed = mine.Vel.Dist2D(default);
@@ -220,16 +268,24 @@ public sealed class Traffic
         float ux = mine.Vel.X / speed, uy = mine.Vel.Y / speed;
         foreach (var mate in mates)
         {
-            if (mate.Slot == mine.Slot || MathF.Abs(mine.Pos.Z - mate.Pos.Z) > 36)
+            if (!mate.Pos.Valid || !mate.Vel.Valid || mate.Slot == mine.Slot || MathF.Abs(mine.Pos.Z - mate.Pos.Z) > 36)
                 continue;
             float x = mate.Pos.X - mine.Pos.X, y = mate.Pos.Y - mine.Pos.Y;
             float ahead = x * ux + y * uy, side = MathF.Abs(x * uy - y * ux);
             float partnerSpeed = mate.Vel.X * ux + mate.Vel.Y * uy;
-            if (ahead <= 0 || ahead > 94 || side >= 34 || speed - partnerSpeed < 35)
+            if (ahead <= 0 || ahead > 94)
+                continue;
+            bool crossing = Crossing(x, y, ux, uy, speed, mate.Vel);
+            if (!crossing && (side >= 34 || speed - partnerSpeed < 35))
                 continue;
             // Moving head-on or across paths: human, objective, then lower slot goes first.
-            if (mate.Bot && !mate.Priority && mate.Vel.Dist2D(default) >= 66 && partnerSpeed < 10 && mine.Slot < mate.Slot)
+            if (mate.Bot && !mate.Priority && mate.Vel.Dist2D(default) >= 66 &&
+                (partnerSpeed < 10 || crossing) && mine.Slot < mate.Slot)
                 continue;
+            blocker = mate.Slot;
+            approachSpeed = speed;
+            headingX = ux;
+            headingY = uy;
             yieldUntil = now + .18f + .02f * (mine.Slot % 4);
             rethink = yieldUntil + .6f;
             return true;

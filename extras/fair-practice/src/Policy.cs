@@ -2,6 +2,7 @@
 namespace FairPractice;
 public readonly record struct P3(float X, float Y, float Z)
 {
+    public bool Valid => float.IsFinite(X) && float.IsFinite(Y) && float.IsFinite(Z);
     public float Dist2D(P3 b) => MathF.Sqrt((X - b.X) * (X - b.X) + (Y - b.Y) * (Y - b.Y));
     public static float Outward(P3 p, P3 origin, P3 velocity)
     {
@@ -26,6 +27,11 @@ public sealed class SightGate
     public float ReadyAt { get; private set; }
     public float LastTurn { get; private set; }
     public bool Seen => seen;
+    public void LoseSight()
+    {
+        seen = false;
+        lastId = 0;
+    }
 
     // Triangular encounter-time jitter. Never computes an aim point or writes a view angle.
     public static float Reaction(float a, float b) => 0.20f + 0.14f * (Math.Clamp(a, 0, 1) + Math.Clamp(b, 0, 1)) / 2f;
@@ -69,10 +75,9 @@ public sealed class SightGate
         yaw += yawV * dt;
         pitch += pitchV * dt;
         // Never request a shot. With no native visual contact even native wall-spam is vetoed.
-        if (!visible || id == 0)
+        if (!visible || id is 0 or uint.MaxValue)
         {
-            seen = false;
-            lastId = 0;
+            LoseSight();
             return true;
         }
 
@@ -108,7 +113,7 @@ public sealed class SiteSquad
 
     public void Start(P3 plant, float t, float seconds, bool planted)
     {
-        if (!planted && Planted)
+        if (!plant.Valid || !float.IsFinite(t) || !float.IsFinite(seconds) || !planted && Planted)
             return;
         if (Center is null || plant.Dist2D(Center.Value) > 200 || MathF.Abs(plant.Z - Center.Value.Z) > Vertical)
             Anchors.Clear();
@@ -117,21 +122,31 @@ public sealed class SiteSquad
         Expires = t + Math.Max(0, seconds);
     }
 
-    static bool SameFloor(P3 a, P3 b) => MathF.Abs(a.Z - b.Z) <= Vertical;
+    static bool SameFloor(P3 a, P3 b) => a.Valid && b.Valid && MathF.Abs(a.Z - b.Z) <= Vertical;
+
+    public void Expire(float now)
+    {
+        if (Center != null && now >= (Planted ? Expires - Escape : Expires))
+            Clear();
+    }
     public void SelectAnchors(float now, IReadOnlyList<Mate> team)
     {
+        Expire(now);
         if (Center is not P3 c)
             return;
-        if (now >= (Planted ? Expires - Escape : Expires))
-        {
-            Clear();
-            return;
-        }
 
         var valid = team.Where(p => p.Bot && !p.Priority && SameFloor(p.Pos, c) && p.Pos.Dist2D(c) <= Outer).ToDictionary(p => p.Slot);
         foreach (int slot in Anchors.Keys.ToArray())
             if (!valid.ContainsKey(slot))
                 Anchors.Remove(slot);
+        // A once-spread pair can converge later. Keep the closer one and look for
+        // a replacement rather than feeding both the same brake at a doorway.
+        if (Anchors.Count == 2)
+        {
+            var pair = Anchors.Keys.OrderBy(i => valid[i].Pos.Dist2D(c)).ThenBy(i => i).ToArray();
+            if (valid[pair[0]].Pos.Dist2D(valid[pair[1]].Pos) < Spread * .7f)
+                Anchors.Remove(pair[1]);
+        }
         int wanted = Math.Min(2, (team.Count + 1) / 2);
         while (Anchors.Count > wanted)
             Anchors.Remove(Anchors.Keys.Last());
@@ -139,8 +154,8 @@ public sealed class SiteSquad
         {
             var candidates = valid.Values.Where(p => !Anchors.ContainsKey(p.Slot) && p.Pos.Dist2D(c) <= Select);
             if (Anchors.Count > 0)
-                candidates = candidates.Where(p => Anchors.Values.All(a => a.Dist2D(p.Pos) >= Spread));
-            var order = candidates.OrderBy(p => Anchors.Count == 0 ? p.Pos.Dist2D(c) : -Anchors.Values.Min(a => a.Dist2D(p.Pos))).ThenBy(p => p.Slot).ToArray();
+                candidates = candidates.Where(p => Anchors.Keys.All(i => valid[i].Pos.Dist2D(p.Pos) >= Spread));
+            var order = candidates.OrderBy(p => Anchors.Count == 0 ? p.Pos.Dist2D(c) : -Anchors.Keys.Min(i => valid[i].Pos.Dist2D(p.Pos))).ThenBy(p => p.Slot).ToArray();
             if (order.Length == 0)
                 break;
             Anchors.Add(order[0].Slot, order[0].Pos);
@@ -152,13 +167,37 @@ public sealed class SiteSquad
     // by this bot. Otherwise brake. This is not a straight-line path to the planted C4.
     public static (float f, float l) WalkBack(P3 here, P3? crumb, float age, float yaw)
     {
-        if (crumb is not P3 q || age < 0 || age > 2f || MathF.Abs(q.Z - here.Z) > 20)
+        if (crumb is not P3 q || !q.Valid || !here.Valid || !float.IsFinite(yaw) || !float.IsFinite(age) || age < 0 || age > 2f || MathF.Abs(q.Z - here.Z) > 20)
             return (0, 0);
         float d = q.Dist2D(here);
         if (d < 8 || d > 72)
             return (0, 0);
         float dx = (q.X - here.X) / d, dy = (q.Y - here.Y) / d, a = yaw * MathF.PI / 180;
         return (.38f * (dx * MathF.Cos(a) + dy * MathF.Sin(a)), .38f * (-dx * MathF.Sin(a) + dy * MathF.Cos(a)));
+    }
+
+    // Never backtrack into a teammate who has since occupied the short return segment.
+    public static bool ReturnClear(int slot, P3 here, P3? crumb, IReadOnlyList<Mate> team)
+    {
+        if (crumb is not P3 target || !target.Valid || !here.Valid)
+            return false;
+        float dx = target.X - here.X, dy = target.Y - here.Y, length2 = dx * dx + dy * dy;
+        if (length2 < 64 || length2 > 72 * 72)
+            return false;
+        foreach (var mate in team)
+        {
+            if (mate.Slot == slot || !mate.Pos.Valid || MathF.Abs(mate.Pos.Z - here.Z) > 36)
+                continue;
+            float x = mate.Pos.X - here.X, y = mate.Pos.Y - here.Y;
+            float along = (x * dx + y * dy) / length2;
+            if (along <= 0)
+                continue;
+            x -= Math.Min(1, along) * dx;
+            y -= Math.Min(1, along) * dy;
+            if (x * x + y * y < 35 * 35)
+                return false;
+        }
+        return true;
     }
 
     // Only brakes an outbound native walking decision. It never teleports, commands an
@@ -168,7 +207,9 @@ public sealed class SiteSquad
         if (danger || Center is not P3 c || !Anchors.TryGetValue(slot, out P3 a) || !SameFloor(p, c))
             return false;
         float d = p.Dist2D(c), travel = p.Dist2D(a), radial = P3.Outward(p, c, v), away = P3.Outward(p, a, v);
-        if (d > Outer)
+        // Do not mistake our own 0.38-speed return command for a new inbound
+        // route. Cancelling on that first velocity sample creates an outward sawtooth.
+        if (!v.Valid || d > Outer || radial < -12 && (!wasBraking || radial < -110))
             return false;
         return (d >= Edge && radial > 12) || (d >= 125 && travel >= 130 && away > 12 && radial > 0) || (wasBraking && (d >= Edge - 5 || (d >= 125 && travel >= 125 && radial >= -5)));
     }
@@ -204,12 +245,19 @@ public sealed class UtilityTeam
 {
     readonly List<(int team, Nade kind, P3 from, float heading, float t)> throws = new();
     readonly List<(int team, int slot, Nade kind, P3 from, float heading, float at)> reservations = new();
-    readonly Dictionary<(int team, int slot), float> lastBid = new();
+    readonly Dictionary<(int team, int slot), (Nade kind, P3 pos, float heading, float until)> waitUntil = new();
+
+    public void Release(int slot)
+    {
+        reservations.RemoveAll(r => r.slot == slot);
+        waitUntil.Remove((2, slot));
+        waitUntil.Remove((3, slot));
+    }
     public void Clear()
     {
         throws.Clear();
         reservations.Clear();
-        lastBid.Clear();
+        waitUntil.Clear();
     }
 
     public void Confirm(int team, Nade kind, P3 from, float heading, float t)
@@ -224,12 +272,13 @@ public sealed class UtilityTeam
     // No real owned grenade, no action. Once primed let engine finish its physical throw.
     public bool Veto(int team, int slot, P3 own, float yaw, Nade kind, bool inInventory, bool primed, float t, IReadOnlyList<Mate> friends)
     {
-        if (kind == Nade.None)
-            return false;
-        if (!inInventory)
-            return true;
         if (primed)
-            return false;
+            return false; // Post-pin suppression could itself cause a release.
+        if (kind == Nade.None || !inInventory || !own.Valid || !float.IsFinite(yaw) || !float.IsFinite(t))
+        {
+            Release(slot);
+            return kind != Nade.None;
+        }
         float rad = yaw * MathF.PI / 180f, dx = MathF.Cos(rad), dy = MathF.Sin(rad);
         bool unsafeFriend = kind != Nade.Smoke && kind != Nade.Decoy && friends.Any(f =>
         {
@@ -241,16 +290,27 @@ public sealed class UtilityTeam
         float delay = kind == Nade.Smoke ? 3.5f : kind == Nade.Fire ? 2f : 0.7f;
         if (throws.Any(x => x.team == team && x.kind == kind && t >= x.t && t - x.t < delay && x.from.Dist2D(own) < 125 && MathF.Abs(x.from.Z - own.Z) < 76 && MathF.Abs(Ang.Delta(yaw, x.heading)) < 25))
             return true;
+        foreach (var stale in reservations.Where(x => t - x.at >= .65f).ToArray())
+            waitUntil[(stale.team, stale.slot)] = (stale.kind, stale.from, stale.heading, stale.at + .83f);
         reservations.RemoveAll(x => x.at > t || t - x.at >= .65f);
         bool overlaps(int qteam, Nade qkind, P3 qfrom, float qheading) => qteam == team && qkind == kind && qfrom.Dist2D(own) < 125 && MathF.Abs(qfrom.Z - own.Z) < 76 && MathF.Abs(Ang.Delta(qheading, yaw)) < 25;
+        // There is no unlocked interval: every accepted attempt has an active lease.
+        // An abandoned leader yields briefly; a teammate can then reserve the lane.
+        reservations.RemoveAll(x => x.slot == slot && !overlaps(x.team, x.kind, x.from, x.heading));
         if (reservations.Any(x => x.slot != slot && overlaps(x.team, x.kind, x.from, x.heading)))
             return true;
         var key = (team, slot);
-        if (!reservations.Any(x => x.team == team && x.slot == slot) && (!lastBid.TryGetValue(key, out var prev) || t - prev >= 2.5f || t < prev))
-        {
+        if (waitUntil.TryGetValue(key, out var prior) && t < prior.until && prior.until - t < .2f
+            && overlaps(team, prior.kind, prior.pos, prior.heading))
+            return true;
+        waitUntil.Remove(key);
+        int leader = reservations.FindIndex(x => x.team == team && x.slot == slot);
+        if (leader < 0)
             reservations.Add((team, slot, kind, own, yaw, t));
-            lastBid[key] = t;
-        }
+        else
+            // Keep original expiry but follow the owner's *current* lane. Otherwise a
+            // small drift lets another NPC claim an already covered direction.
+            reservations[leader] = (team, slot, kind, own, yaw, reservations[leader].at);
 
         return false;
     }

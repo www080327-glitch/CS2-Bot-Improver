@@ -12,7 +12,7 @@ namespace FairPracticeServer;
 public sealed class FairPracticePlugin : BasePlugin
 {
     public override string ModuleName => "FairPractice";
-    public override string ModuleVersion => "0.2.0";
+    public override string ModuleVersion => "0.3.0";
     public override string ModuleAuthor => "FairPractice contributors";
 
     sealed class BotData
@@ -24,6 +24,8 @@ public sealed class FairPracticePlugin : BasePlugin
         public readonly DrawGate Draw = new();
         public readonly BurstRhythm Rhythm = new();
         public uint FullAuto;
+        public float EquipUntil, BlindUntil;
+        public bool WasAnchor;
         public bool Moving, Yielding;
         public float LastPitch, LastViewAt = -1;
         public long ShotToken, BrakeToken;
@@ -51,9 +53,14 @@ public sealed class FairPracticePlugin : BasePlugin
     float worstRate;
     int rnd, shots, headKills, kills, vetoLeaks, throws, unpaired, brakes, takes, missedApi;
     float nextSelect, highestTurn, lastPlant = -1;
-    bool wasArmed;
+    bool wasArmed, roundClosed;
+    float holdForTakeover, lastTick = -1;
+    int serial, stickyCleanupErrors, respawns, interruptedReturns, cancelledYields;
+    readonly HashSet<int> taken = new();
+    string? lastRoundSummary;
     static bool Valid(CCSPlayerController? p) => p != null && p.IsValid && p.PawnIsAlive && !p.IsHLTV;
-    static bool Bot(CCSPlayerController? p) => Valid(p) && p!.IsBot && !p.HasBeenControlledByPlayerThisRound && !p.ControllingBot;
+    bool Bot(CCSPlayerController? p) => Valid(p) && p!.IsBot && !p.HasBeenControlledByPlayerThisRound
+        && !p.ControllingBot && !taken.Contains(p.Slot) && p.PlayerPawn.Raw is not (0 or uint.MaxValue);
     static bool PrivateCompetitive() => ConVar.Find("sv_lan")?.GetPrimitiveValue<bool>() == true && ConVar.Find("game_type")?.GetPrimitiveValue<int>() == 0 && ConVar.Find("game_mode")?.GetPrimitiveValue<int>() == 1;
     static P3 Pos(Vector v) => new(v.X, v.Y, v.Z);
     static float Time => Server.CurrentTime;
@@ -65,7 +72,8 @@ public sealed class FairPracticePlugin : BasePlugin
         if (w == null || a == null || !a.IsValid)
             return ("", false, null);
         uint id = w.ActiveWeapon.Raw;
-        return (a.DesignerName, id is not (0 or uint.MaxValue) && w.MyWeapons.Any(h => h.Raw == id)
+        return (a.DesignerName, id is not (0 or uint.MaxValue) && id == a.EntityHandle.Raw
+            && w.MyWeapons.Any(h => h.Raw == id && h.Value is { IsValid: true })
             && a.OwnerEntity.Raw == pawn.EntityHandle.Raw, a);
     }
 
@@ -113,10 +121,14 @@ public sealed class FairPracticePlugin : BasePlugin
                 }
 
                 if (!bots.Values.Any(b => b.Pawn == pawn))
+                {
+                    if (heading.ContainsKey(pawn))
+                        unknownThrower++; // Changed control before delayed attribution.
                     return;
+                }
                 audit.Note(pawn, kind, Time, true);
                 var v = Pos(pr.InitialVelocity);
-                if (!heading.TryGetValue(pawn, out var view) || Time - view.LastViewAt > .12f
+                if (!heading.TryGetValue(pawn, out var view) || Time < view.LastViewAt || Time - view.LastViewAt > .12f
                     || !float.IsFinite(v.X + v.Y + v.Z + view.LastAngle + view.LastPitch)
                     || v.Dist2D(default) < 1)
                 {
@@ -131,26 +143,51 @@ public sealed class FairPracticePlugin : BasePlugin
                     offAxisProjectiles++;
             });
         });
-        RegisterListener<Listeners.OnMapStart>(_ => ResetAll());
-        RegisterListener<Listeners.OnMapEnd>(ResetAll);
-        RegisterListener<Listeners.OnClientDisconnect>(slot => Forget(slot));
+        RegisterListener<Listeners.OnMapStart>(_ =>
+        {
+            ResetAll();
+            roundClosed = false;
+            lastRoundSummary = null;
+        });
+        RegisterListener<Listeners.OnMapEnd>(() =>
+        {
+            ResetAll();
+            roundClosed = true;
+        });
+        RegisterListener<Listeners.OnClientDisconnect>(slot =>
+        {
+            Forget(slot);
+            taken.Remove(slot);
+        });
         RegisterEventHandler<EventRoundStart>((e, i) =>
         {
             ResetAll();
+            roundClosed = false;
             rnd++;
             return HookResult.Continue;
         });
         RegisterEventHandler<EventRoundEnd>((e, i) =>
         {
             if (wasArmed)
-                Report();
+                Report(true);
             ResetAll();
+            roundClosed = true;
             return HookResult.Continue;
         });
         RegisterEventHandler<EventBotTakeover>((e, i) =>
         {
-            foreach (int s in bots.Keys.ToArray())
-                Forget(s);
+            if (e.Botid is { IsValid: true, IsBot: true } bot)
+            {
+                // Latch the slot before the engine's takeover flags catch up.
+                taken.Add(bot.Slot);
+                Forget(bot.Slot);
+            }
+            else
+            {
+                foreach (int s in bots.Keys.ToArray())
+                    Forget(s);
+                holdForTakeover = Time + .25f;
+            }
             takes++;
             return HookResult.Continue;
         }, HookMode.Pre);
@@ -180,15 +217,39 @@ public sealed class FairPracticePlugin : BasePlugin
                 fire.Add((new(e.X, e.Y, e.Z), Time + 8));
             return HookResult.Continue;
         });
+        RegisterEventHandler<EventPlayerBlind>((e, i) =>
+        {
+            if (!wasArmed || !PrivateCompetitive() || !Bot(e.Userid) || !(e.BlindDuration > 0)
+                || !float.IsFinite(e.BlindDuration) || !bots.TryGetValue(e.Userid!.Slot, out var s)
+                || e.Userid.PlayerPawn.Value is not { } pawn || pawn.EntityHandle.Raw != s.Pawn
+                || ExternallyControlled(e.Userid.Slot))
+                return HookResult.Continue;
+            s.BlindUntil = Math.Max(s.BlindUntil, Time + e.BlindDuration);
+            s.Sight.LoseSight();
+            shotsSeen.Remove(e.Userid.Slot);
+            var (name, _, active) = Weapon(pawn);
+            bool gear = Gear.Kind(name) != Nade.None;
+            if (gear && active != null && Committed(active.As<CBaseCSGrenade>()))
+                return HookResult.Continue;
+            if (gear)
+            {
+                s.Draw.Clear();
+                utility.Release(e.Userid.Slot);
+            }
+            if (gear || Gear.IsGun(name))
+                Mask(e.Userid.Slot, s, gear || Gear.HasAlternateFire(name) ?
+                    (ulong)(PlayerButtons.Attack | PlayerButtons.Attack2) : (ulong)PlayerButtons.Attack);
+            return HookResult.Continue;
+        }, HookMode.Pre);
         RegisterEventHandler<EventPlayerHurt>((e, i) =>
         {
-            if (Bot(e.Userid) && bots.TryGetValue(e.Userid!.Slot, out var s))
+            if (Bot(e.Userid) && bots.TryGetValue(e.Userid!.Slot, out var s) && s.Pawn == e.Userid.PlayerPawn.Raw)
                 s.DamageUntil = Time + 1.6f;
             return HookResult.Continue;
         });
         RegisterEventHandler<EventPlayerDeath>((e, i) =>
         {
-            if (wasArmed && e.Attacker is { IsValid: true } a && a.IsBot && !a.HasBeenControlledByPlayerThisRound && e.Userid is { IsValid: true } v && v.TeamNum != a.TeamNum)
+            if (wasArmed && e.Attacker is { IsValid: true } a && a.IsBot && !a.HasBeenControlledByPlayerThisRound && !a.ControllingBot && !taken.Contains(a.Slot) && e.Userid is { IsValid: true } v && v.TeamNum != a.TeamNum)
             {
                 kills++;
                 if (e.Headshot)
@@ -213,6 +274,8 @@ public sealed class FairPracticePlugin : BasePlugin
             if (active != null && Gear.Kind(name) != Nade.None && Committed(active.As<CBaseCSGrenade>()))
                 return HookResult.Continue;
             s.Draw.Clear();
+            utility.Release(e.Userid.Slot);
+            s.EquipUntil = Time + .12f; // event can lead ActiveWeapon by several frames
             s.Rhythm.Clear();
             s.FullAuto = 0;
             Mask(e.Userid.Slot, s, (ulong)(PlayerButtons.Attack | PlayerButtons.Attack2));
@@ -227,18 +290,19 @@ public sealed class FairPracticePlugin : BasePlugin
             var k = Gear.Kind(e.Weapon);
             if (k == Nade.None)
                 return HookResult.Continue;
+            var pawn = e.Userid.PlayerPawn.Value;
+            if (pawn == null || pawn.EntityHandle.Raw != s.Pawn || pawn.EntityHandle.Raw != e.Userid.PlayerPawn.Raw)
+            {
+                unknownThrower++;
+                return HookResult.Continue;
+            }
             audit.Note(s.Pawn, k, Time, false);
             throws++;
-            var pawn = e.Userid.PlayerPawn.Value;
-            if (pawn == null || pawn.EntityHandle.Raw != s.Pawn)
+            var (name, owned, active) = Weapon(pawn);
+            if (!s.Draw.Consume(Time, active?.EntityHandle.Raw ?? 0, k, owned && Gear.Kind(name) == k,
+                pawn.EyeAngles.Y, pawn.EyeAngles.X))
                 unpaired++;
-            else
-            {
-                var (name, owned, active) = Weapon(pawn);
-                if (!s.Draw.Consume(Time, active?.EntityHandle.Raw ?? 0, k, owned && Gear.Kind(name) == k,
-                    pawn.EyeAngles.Y, pawn.EyeAngles.X))
-                    unpaired++;
-            }
+            utility.Release(e.Userid.Slot);
             utility.Confirm(s.Team, k, s.LastPos, s.LastAngle, Time);
             return HookResult.Continue;
         });
@@ -249,19 +313,31 @@ public sealed class FairPracticePlugin : BasePlugin
             var weapon = "weapon_" + e.Weapon.Replace("weapon_", "", StringComparison.Ordinal);
             if (!Gear.IsGun(weapon))
                 return HookResult.Continue;
+            if (!PrivateCompetitive() || e.Userid.PlayerPawn.Value is not { } owner || owner.EntityHandle.Raw != s.Pawn
+                || ExternallyControlled(e.Userid.Slot))
+                return HookResult.Continue;
             shots++;
-            if (s.FullAuto != 0 && e.Userid.PlayerPawn.Value is { } owner && owner.EntityHandle.Raw == s.Pawn
-                && owner.WeaponServices?.ActiveWeapon.Raw == s.FullAuto)
-            {
-                if (s.Rhythm.Shot(s.FullAuto, Time, s.Moving, Random.Shared.NextSingle(), Random.Shared.NextSingle()))
-                    burstRests++;
-                longestBurst = Math.Max(longestBurst, s.Rhythm.Run);
-            }
             if (s.ShotToken > 0)
                 vetoLeaks++;
+            var (name, owned, active) = Weapon(owner);
+            if (s.FullAuto != 0 && owned && name == weapon && active?.EntityHandle.Raw == s.FullAuto
+                && !active.As<CCSWeaponBase>().InReload)
+            {
+                if (s.Rhythm.Shot(s.FullAuto, Time, s.Moving, Random.Shared.NextSingle(), Random.Shared.NextSingle()))
+                {
+                    burstRests++;
+                    Mask(e.Userid.Slot, s, (ulong)PlayerButtons.Attack);
+                }
+                longestBurst = Math.Max(longestBurst, s.Rhythm.Run);
+            }
             if (s.Sight.Seen && shotsSeen.Add(e.Userid!.Slot))
                 firstShots.Add(1000 * (Time - s.Sight.AcquiredAt));
             return HookResult.Continue;
+        });
+        AddCommand("fp_last", "Last completed private practice round summary", (p, c) =>
+        {
+            if (p == null && PrivateCompetitive())
+                Server.PrintToConsole(lastRoundSummary ?? "[FairPractice] No completed LAN round on this map.");
         });
         AddCommand("fp_status", "Read-only private practice status", (p, c) =>
         {
@@ -287,8 +363,9 @@ public sealed class FairPracticePlugin : BasePlugin
     }
 
     public override void Unload(bool hotReload) => ResetAll();
-    void Report()
+    void Report(bool completed = false)
     {
+        audit.Age(Time);
         var a = firstShots.Order().ToArray();
         string pct(double f) => a.Length > 0 ? a[(int)Math.Ceiling(f * (a.Length - 1))].ToString("F0") : "n/a";
         var line = $"[FairPractice] round={rnd} private={PrivateCompetitive()} api={(api != null)} armed={wasArmed} anchors=[{string.Join(",", site.Anchors.Keys)}] brakes={brakes} gunshots={shots} shotsWhileVeto={vetoLeaks} botEnemyKills={kills} headKills={headKills} firstShotVisible_n={a.Length} firstShot_ms_min/p50/p95={pct(0)}/{pct(.5)}/{pct(.95)} maxObservedYawTick={highestTurn:F1} nativeThrows={throws} pairedProjectiles={audit.Pairs} unmatchedBotProjectile={audit.OrphanProjectiles} unmatchedThrowEvent={audit.OrphanEvents} pendingAudit={audit.Pending} unknownThrower={unknownThrower} emptySiteSamples={emptySite}/{siteSamples} takeoverResets={takes} apiFailures={missedApi}";
@@ -303,25 +380,51 @@ public sealed class FairPracticePlugin : BasePlugin
         var bins = string.Join(",", utilityTicks.OrderBy(x => x.Key).Select(x => $"{x.Key}:{x.Value}"));
         Server.PrintToConsole($"[FairPractice] v={ModuleVersion} bots={bots.Count} turnCuts={rateCuts} invalidRates={oddRates} observedView_n={viewSamples} p95_deg_s_bin={p95 * 10} max_deg_s={worstRate:F0} jumpsOver45={fastTicks} fullAutoPauses={burstRests} maxAutoRun={longestBurst} trafficYields={yields}");
         Server.PrintToConsole($"[FairPractice] gearTicks=[{bins}] equipHolds={equipHolds} drawWait={noDraw} noFacing={badFocus} lateAnomalies={lateAnomalies} throwsWithoutFreshProof={unpaired} flight_n={observedProjectiles} backwards={reverseProjectiles} offAxis={offAxisProjectiles} unknownFlight={speedUnknown}");
+        // One whole observation per line: never mix the totals of two adjacent rounds.
+        string record = $"[FP3] serial={++serial} version={ModuleVersion} round={rnd} complete={(completed ? 1 : 0)} lan={(PrivateCompetitive() ? 1 : 0)} api={(api != null ? 1 : 0)} armed={(wasArmed ? 1 : 0)} bots={bots.Count} views={viewSamples} cuts={rateCuts} jumps={fastTicks} invalidRates={oddRates} shots={shots} pauses={burstRests} vetoLeaks={vetoLeaks} yields={yields} released={cancelledYields} siteSamples={siteSamples} empty={emptySite} blockedReturns={interruptedReturns} throws={throws} paired={audit.Pairs} unknown={unknownThrower + speedUnknown} orphans={audit.OrphanEvents + audit.OrphanProjectiles} pending={audit.Pending} flights={observedProjectiles} reverse={reverseProjectiles} offAxis={offAxisProjectiles} late={lateAnomalies} missingProof={unpaired} equip={equipHolds} takeovers={takes} recycled={respawns} apiErrors={missedApi} cleanupErrors={stickyCleanupErrors} END";
+        Server.PrintToConsole(record);
+        if (completed)
+            lastRoundSummary = record;
     }
 
     void Forget(int slot)
     {
         if (!bots.Remove(slot, out var s))
             return;
+        // Do not retry a stale ticket after a slot has changed hands. Keep failed releases
+        // visible across rounds rather than silently forgetting them on reset.
+        void Release(Func<bool> stop)
+        {
+            try
+            {
+                if (stop())
+                    return;
+            }
+            catch (Exception ex)
+            {
+                Server.PrintToConsole("[FairPractice] Controller release failed: " + ex.GetType().Name);
+            }
+            stickyCleanupErrors++;
+        }
         if (s.ShotToken > 0)
-            api?.CancelUsercmdSuppression(slot, s.ShotToken);
+            Release(() => api?.CancelUsercmdSuppression(slot, s.ShotToken) == true);
         if (s.BrakeToken > 0)
-            api?.CancelUsercmdMovement(slot, s.BrakeToken);
+            Release(() => api?.CancelUsercmdMovement(slot, s.BrakeToken) == true);
+        utility.Release(slot);
         shotsSeen.Remove(slot);
         site.Anchors.Remove(slot);
     }
 
-    void ResetAll()
+    void ResetAll(bool keepControlExclusions = false)
     {
         foreach (int slot in bots.Keys.ToArray())
             Forget(slot);
         site.Clear();
+        if (!keepControlExclusions)
+            taken.Clear();
+        holdForTakeover = 0;
+        lastTick = -1;
+        respawns = interruptedReturns = cancelledYields = 0;
         utility.Clear();
         audit.Clear();
         unknownThrower = siteSamples = emptySite = 0;
@@ -405,15 +508,20 @@ public sealed class FairPracticePlugin : BasePlugin
 
     void Tick()
     {
-        if (api == null || !PrivateCompetitive())
+        if (api == null || !PrivateCompetitive() || roundClosed || !float.IsFinite(Time))
         {
             if (wasArmed)
-                ResetAll();
+                ResetAll(keepControlExclusions: true);
             return;
         }
 
-        wasArmed = true;
         float t = Time;
+        if (t < lastTick)
+            ResetAll(keepControlExclusions: true);
+        if (t < holdForTakeover)
+            return;
+        lastTick = t;
+        wasArmed = true;
         audit.Age(t);
         fire.RemoveAll(x => x.until < t);
         // Only same-team positions are exposed to a bot's planner. No enemy positions, voices,
@@ -449,6 +557,7 @@ public sealed class FairPracticePlugin : BasePlugin
                 site.Start(Pos(v), t, 1.25f, false);
         }
 
+        site.Expire(t);
         if (t >= nextSelect)
         {
             site.SelectAnchors(t, byTeam[2]);
@@ -465,7 +574,7 @@ public sealed class FairPracticePlugin : BasePlugin
         {
             var pawn = p.PlayerPawn.Value;
             var native = pawn?.Bot;
-            if (native == null || pawn!.AbsOrigin is not { } pos)
+            if (native == null || pawn!.AbsOrigin is not { } pos || pawn.EntityHandle.Raw != p.PlayerPawn.Raw)
             {
                 Forget(p.Slot);
                 continue;
@@ -475,6 +584,8 @@ public sealed class FairPracticePlugin : BasePlugin
             uint id = p.PlayerPawn.Raw;
             if (!bots.TryGetValue(slot, out var s) || s.Pawn != id)
             {
+                if (s != null)
+                    respawns++;
                 Forget(slot);
                 bots[slot] = s = new()
                 {
@@ -517,7 +628,8 @@ public sealed class FairPracticePlugin : BasePlugin
             s.LastViewAt = t;
             var (w, owned, active) = Weapon(pawn);
             var k = Gear.Kind(w);
-            bool see = native.IsEnemyVisible && pawn.BlindUntilTime <= t;
+            bool blind = !float.IsFinite(pawn.BlindUntilTime) || pawn.BlindUntilTime > t || s.BlindUntil > t;
+            bool see = native.IsEnemyVisible && !blind;
             // Apply a scalar brake only to stock AI rates, never to camera, punch or target.
             var pace = k != Nade.None ? Pace.Utility : see ? Pace.Engaged : Pace.Roam;
             var motion = s.Turn.Step(t, Server.TickInterval, native.LookYawVel, native.LookPitchVel, pace);
@@ -547,7 +659,7 @@ public sealed class FairPracticePlugin : BasePlugin
             bool hazard = s.DamageUntil > t || fire.Any(f => MathF.Abs(f.pos.Z - own.Z) < 110 && f.pos.Dist2D(own) < 260)
                 || pawn.MoveType == MoveType_t.MOVETYPE_LADDER || pawn.GroundEntity is not { IsValid: true }
                 || native.IsStuck || native.IsAvoidingGrenade.Timestamp > t || native.IsOpeningDoor || mate.Priority
-                || k != Nade.None || w == "weapon_c4" || !float.IsFinite(yaw);
+                || k != Nade.None || w == "weapon_c4" || blind || !own.Valid || !mate.Vel.Valid || !float.IsFinite(yaw);
             ulong buttons = 0;
             bool gun = Gear.IsGun(w);
             s.Moving = mate.Vel.Dist2D(default) > 110;
@@ -570,9 +682,15 @@ public sealed class FairPracticePlugin : BasePlugin
 
             var state = ThrowState.Idle;
             if (k == Nade.None || active == null)
+            {
                 s.Draw.Clear();
+                utility.Release(slot);
+                if (t < s.EquipUntil && (active == null || gun))
+                    buttons = (ulong)(PlayerButtons.Attack | PlayerButtons.Attack2);
+            }
             else
             {
+                s.EquipUntil = 0;
                 var g = active.As<CBaseCSGrenade>();
                 bool committed = Committed(g);
                 bool previousBad = s.Draw.BadCommit;
@@ -586,14 +704,20 @@ public sealed class FairPracticePlugin : BasePlugin
                     badFocus++;
                 if (!previousBad && s.Draw.BadCommit)
                     lateAnomalies++;
-                if (!committed && (state != ThrowState.Eligible || !motion.Valid || pawn.BlindUntilTime > t
-                    || utility.Veto(s.Team, slot, own, yaw, k, owned, false, t, byTeam[s.Team])))
+                bool eligible = state == ThrowState.Eligible && motion.Valid && !blind;
+                if (!committed && !eligible)
+                    utility.Release(slot);
+                if (!committed && (!eligible || utility.Veto(s.Team, slot, own, yaw, k, owned, false, t, byTeam[s.Team])))
                     buttons = (ulong)(PlayerButtons.Attack | PlayerButtons.Attack2);
             }
 
             Mask(slot, s, buttons);
             s.Draw.Allow(state, buttons == 0 && s.ShotToken == 0);
-            if (s.Team == 2 && site.SaveFootstep(slot, own) && !hazard)
+            bool anchor = s.Team == 2 && site.Anchors.ContainsKey(slot);
+            if (!anchor || !s.WasAnchor || hazard)
+                s.Foot = null;
+            s.WasAnchor = anchor;
+            if (anchor && site.SaveFootstep(slot, own) && !hazard)
             {
                 s.Foot = own;
                 s.FootAt = t;
@@ -603,7 +727,12 @@ public sealed class FairPracticePlugin : BasePlugin
             // off or use real utility on site without following a chase out of the site.
             bool brake = p.TeamNum == 2 && site.Brake(slot, own, mate.Vel, hazard || t < s.RoamUntil,
                 s.BrakeToken > 0 && !s.Yielding);
-            var move = SiteSquad.WalkBack(own, s.Foot, t - s.FootAt, yaw);
+            var move = brake ? SiteSquad.WalkBack(own, s.Foot, t - s.FootAt, yaw) : (0, 0);
+            if (move != (0, 0) && !SiteSquad.ReturnClear(slot, own, s.Foot, byTeam[s.Team]))
+            {
+                interruptedReturns++;
+                move = (0, 0);
+            }
             // Bound a continuous hold; periodically let native pathfinding advance.
             // Damage, floor changes and the escape timer always release immediately.
             if (brake && s.BrakeToken > 0 && t - s.BrakeSince > 1.25f)
@@ -615,6 +744,8 @@ public sealed class FairPracticePlugin : BasePlugin
                 || lastPlant >= 0 && site.Center == null, byTeam[s.Team]);
             if (yielding && !s.Yielding)
                 yields++;
+            if (!yielding && s.Yielding)
+                cancelledYields++;
             s.Yielding = yielding;
             Brake(slot, s, brake || yielding, t, yielding ? (0, 0) : move);
         }

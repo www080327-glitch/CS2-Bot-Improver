@@ -127,7 +127,8 @@ namespace CounterStrikeSharp.API.Core
     public class Event { public CCSPlayerController? Userid; }
     public class EventRoundStart : Event { }
     public class EventRoundEnd : Event { }
-    public class EventBotTakeover : Event { }
+    public class EventBotTakeover : Event { public CCSPlayerController? Botid; }
+    public class EventPlayerBlind : Event { public float BlindDuration; }
     public class EventBombPlanted : Event { }
     public class EventBombDefused : Event { }
     public class EventBombExploded : Event { }
@@ -153,10 +154,10 @@ namespace CounterStrikeSharp.API.Core
         public void AddCommand(string name, string desc, Action<CCSPlayerController?, Command> cb) => commands[name] = cb;
         public T Hook<T>() where T : Delegate => (T)hooks[typeof(T)];
         public void Emit<T>(T e) => ((Func<T, object?, HookResult>)hooks[typeof(T)])(e, null);
-        public string Status()
+        public string Status(string name = "fp_status")
         {
             API.Server.Lines.Clear();
-            commands["fp_status"](null, new());
+            commands[name](null, new());
             return string.Join(" ", API.Server.Lines);
         }
     }

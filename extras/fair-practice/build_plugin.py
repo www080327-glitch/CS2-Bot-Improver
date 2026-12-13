@@ -1,5 +1,6 @@
 """Build the managed server plug-in against an exact, user-supplied upstream ZIP."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -7,7 +8,7 @@ import sys
 import tempfile
 import zipfile
 
-from practice import BIN, HERE, atomic, tagzip
+from practice import BIN, HERE, atomic, build_receipt, join, managed, private_path, tagzip
 
 
 REFERENCES = (
@@ -19,6 +20,7 @@ PRODUCTS = ("FairPractice.dll", "FairPractice.deps.json")
 
 
 def build(archive: Path, dotnet: str) -> None:
+    private_path(HERE)
     version = tagzip(archive)  # Reject unknown archives before reading DLLs or writing output.
     with tempfile.TemporaryDirectory(prefix="fairpractice-build-") as temp:
         tmp = Path(temp)
@@ -35,8 +37,11 @@ def build(archive: Path, dotnet: str) -> None:
             f"-p:RestoreConfigFile={HERE / 'NuGet.Config'}",
         ], cwd=HERE, env=env, check=True)
         products = {name: (out / name).read_bytes() for name in PRODUCTS}
+        target = HERE / "bin" / BIN[version]
         for name, data in products.items():
-            atomic(HERE / "bin" / BIN[version] / name, data)
+            atomic(join(target, name), data)
+        atomic(join(target, "build.json"), json.dumps(build_receipt(version, products), sort_keys=True, indent=2).encode())
+        managed(version)
     print(f"Built {version} server plug-in in bin/{BIN[version]}/ (no game files installed).")
 
 

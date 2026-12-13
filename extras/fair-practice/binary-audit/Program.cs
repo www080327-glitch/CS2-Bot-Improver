@@ -46,7 +46,7 @@ foreach (var dir in new[]
         "get_InitialVelocity",
         "get_ActiveWeapon",
         "get_ThrowAnimating",
-        "get_IsStuck"
+        "get_IsStuck", "get_Botid", "get_BlindDuration", "get_InReload"
     };
     Check(req.All(refs.Contains), dir + " compiled IL uses expected NPC-only senses and veto API");
     var forbid = new[]

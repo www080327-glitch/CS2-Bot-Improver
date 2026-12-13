@@ -1,6 +1,6 @@
 """Exercises the user-facing Python CLI against both actual, pinned Windows archives."""
 from pathlib import Path
-import sys,subprocess,tempfile,zipfile,hashlib,os,re
+import sys,subprocess,tempfile,zipfile,hashlib,os,re,json
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import practice as p
 def run(*args,ok=True):
@@ -54,9 +54,15 @@ def suite(arc):
   ck('Restored every affected original byte' in run('restore',root) and all(p.hashfile(root/f)==v for f,v in initial.items()) and not any((root/f).exists() for f in p.NEW),f'{tag} rollback returns all {len(initial)} reference-file hashes to original')
   output=d/'fresh.zip';ck('verified fresh practice package' in run('build',arc,'--out',output),f'{tag} user-facing fresh ZIP builder verifies every payload CRC')
   with zipfile.ZipFile(output) as repaired:
-   names=set(repaired.namelist());keep=set(orig.namelist())-{n for n in orig.namelist() if any(n.startswith(p.PL+x+'/') for x in p.OFF) or n==p.OFFFILES[-1]}
-   ck(names==keep|set(p.NEW),f'{tag} file set: only declared retirements and 2 added managed files')
-   ck(all(orig.read(n)==repaired.read(n) for n in keep-set(p.VP+[p.CFG])),f'{tag} all retained unrelated files byte identical')
+   names=set(repaired.namelist());keep={n for n in orig.namelist() if p.include(n)}
+   ck(names==keep|set(p.NEW) and set(p.verify_package(arc,output))==names,f'{tag} all standalone overlay payloads match approved bytes')
+   ck(all(orig.read(n)==repaired.read(n) for n in keep-set(p.VP+[p.CFG]+p.options(tag))),f'{tag} all retained unrelated files byte identical')
+   ck({n for n in names if n.endswith('.dll') and n.startswith(p.PL)}=={p.PL+'BotControllerImpl/BotControllerImpl.dll',p.NEW[0]},f'{tag} controller and FairPractice only')
+   ck(not any(n.startswith(('backup/','Panel','addons/BotHider','addons/BotVision')) or 'BotHider' in n or 'RayTrace' in n or n=='gameinfo.gi' for n in names),f'{tag} no switcher, upstream gameinfo or identity/reveal addons in overlay')
+   core=json.loads(repaired.read(p.CORE))
+   ck(core['FollowCS2ServerGuidelines'] and not core['UnlockConCommands'] and not core['UnlockConVars'],f'{tag} host guidelines retained, command and cvar unlocks disabled')
+   ck(p.COMMANDS not in names or json.loads(repaired.read(p.COMMANDS))['commands']['require_permissions'],f'{tag} permissions required where native config exists')
+   ck({k for k in names if k.startswith('cfg/')}==set(p.MODES)|{p.CFG},f'{tag} no extra gamemode configs')
   same=p.hashfile(output);ck('output exists' in run('build',arc,'--out',output,ok=False) and p.hashfile(output)==same,f'{tag} never overwrites existing output')
   ck(p.hashfile(arc) in p.VERS,f'{tag} input archive still byte-exact')
 if __name__=='__main__':

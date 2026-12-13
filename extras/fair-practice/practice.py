@@ -7,8 +7,11 @@ HERE=Path(__file__).resolve().parent
 VERS={"effb3c9c76301f74da1582fb167b44fa12b86772c2cacc91848767c27db92e67":"v1.4.7","8f6013be680236e47ff984e85ca9f6d06224e9f6cde2a293df7296639028b515":"v1.4.10"}
 BIN={"v1.4.7":"v147","v1.4.10":"v1410"}
 PL="addons/counterstrikesharp/plugins/"
-OFF=["BotAI","BotAimImprover","BotBuy","BotRandomizer","BotState","NadeSystem"]
-OFFFILES=[PL+x+"/"+x+".dll" for x in OFF]+["addons/metamod/BotVision.vdf"]
+OFF=["BotAI","BotAimImprover","BotBuy","BotRandomizer","BotState","NadeSystem","BotHiderImpl","RoundDamageRecap"]
+OFFFILES=[PL+x+"/"+x+".dll" for x in OFF]+["addons/metamod/"+x+".vdf" for x in ("BotVision","BotHider","RayTrace")]
+CORE="addons/counterstrikesharp/configs/core.json"
+COMMANDS="addons/BotController/config.json"
+MODES=("cfg/gamemode_competitive.cfg","cfg/gamemode_competitive_offline.cfg")
 NEW=[PL+"FairPractice/FairPractice.dll",PL+"FairPractice/FairPractice.deps.json"]
 ACTIVE="overrides/botprofile.vpk"; VP=[ACTIVE]+[f"overrides/{x}/botprofile.vpk" for x in ("Low","Medium","High")]
 CFG="cfg/my_bot_normal_config.cfg"
@@ -108,28 +111,92 @@ def patchv(b):
 def tagzip(archive):
     version=VERS.get(hashfile(archive));require(version,"unknown input SHA-256: expected original standard Windows v1.4.7 or v1.4.10 ZIP, not an unpacked/repacked/rules_unchanged archive")
     return version
+def build_receipt(version,products):
+    # Prevent accidental cross-version and stale V2 DLL selection; this is an integrity
+    # receipt, not a publisher signature. When using a bundle verify its separate SHA.
+    source=HERE/'src'
+    files=sorted([x for x in source.iterdir() if x.suffix in ('.cs','.csproj')])
+    require(files and all(x.is_file() for x in files),'missing FairPractice sources')
+    return dict(version=version,upstream=next(k for k,v in VERS.items() if v==version),
+                source={x.name:hashfile(x) for x in files},
+                products={k:digest(v) for k,v in products.items()})
+
+def managed(version):
+    root=HERE/'bin'/BIN[version]
+    result={}
+    for k in NEW:
+        name=Path(k).name
+        product=join(root,name)
+        require(product.is_file(), 'plugin not built for '+version+'; run build_plugin.py with its original ZIP first')
+        result[name]=product.read_bytes()
+    receipt=join(root,"build.json")
+    require(receipt.is_file() and json.loads(receipt.read_text('utf-8'))==build_receipt(version,result),
+            'inconsistent or stale plugin; rebuild with the original ZIP')
+    require("FairPractice/0.3.0" in json.loads(result["FairPractice.deps.json"])["libraries"],"incorrect module version")
+    return {k:result[Path(k).name] for k in NEW}
+
+def options(version):
+    return [k for k in (CORE,COMMANDS) if k in refs()[version]["files"]]
+def include(name):
+    # Build a private competitive overlay, not the upstream online switcher.
+    # Keep the host game's own gameinfo.gi; windows_copy installs two mount lines.
+    if name.endswith('/') or name in OFFFILES:return False
+    if name in MODES or name==CFG or name in VP:return True
+    if name.startswith(PL):return name.startswith(PL+"BotControllerImpl/")
+    if name.startswith("addons/counterstrikesharp/shared/BotHiderApi/"):return False
+    return name in ("addons/metamod.vdf","addons/metamod_x64.vdf") or name.startswith(
+        ("addons/metamod/","addons/counterstrikesharp/","addons/BotController/"))
+
 def patched(original,version):
     results={k:patchv(original[k]) for k in VP}
     results[CFG]=CONFIG.replace(b'\n',b'\r\n')
     results.update(dict.fromkeys(OFFFILES,None))
-    for k in NEW:
-        product=HERE/'bin'/BIN[version]/Path(k).name
-        require(product.is_file(), 'plugin not built for '+version+'; run build_plugin.py with its original ZIP first')
-        results[k]=product.read_bytes()
+    # Do not inherit the release's optional server command/cvar unlocks.
+    for key in options(version):
+        require(digest(original[key])==refs()[version]["files"][key],"unexpected host settings")
+        settings=json.loads(original[key])
+        if key==CORE:
+            settings.update(FollowCS2ServerGuidelines=True,UnlockConCommands=False,UnlockConVars=False)
+        else:
+            settings["commands"]["require_permissions"]=True
+        results[key]=(json.dumps(settings,indent=2)+"\n").encode()
+    results.update(managed(version))
     return results
+def package_index(archive):
+    version=tagzip(archive)
+    with zipfile.ZipFile(archive) as z:
+        update=patched({k:z.read(k) for k in VP+options(version)},version)
+        expected={k:digest(update[k] if k in update else z.read(k)) for k in z.namelist() if include(k)}
+        expected.update({k:digest(update[k]) for k in NEW})
+    return expected
+
+def verify_package(archive,dest):
+    expected=package_index(archive)
+    with zipfile.ZipFile(dest) as z:
+        require(len(z.namelist())==len(expected) and set(z.namelist())==set(expected),'unexpected practice ZIP contents')
+        for name,sha in expected.items():
+            require(digest(z.read(name))==sha,'practice ZIP mismatch: '+name)
+    return expected
+
 def pack(archive,dest):
+    private_path(dest)
     version=tagzip(archive);require(not dest.exists(),"output exists; WILL NOT overwrite")
     with zipfile.ZipFile(archive) as z:
-        update=patched({k:z.read(k) for k in VP},version)
+        update=patched({k:z.read(k) for k in VP+options(version)},version)
         # Backup-free fresh package only: do not overlay this ZIP onto a modded game.
         # Use the guarded apply operation for an existing private installation.
         with tempfile.NamedTemporaryFile(dir=dest.parent,prefix='.fairpack-',delete=False) as f:tmp=Path(f.name)
         try:
             with zipfile.ZipFile(tmp,'w',zipfile.ZIP_DEFLATED,compresslevel=3) as zout:
-                for name in z.namelist():
-                    if any(name.startswith(PL+d+'/') for d in OFF) or name==OFFFILES[-1]:continue
-                    zout.writestr(name,update[name] if name in update else z.read(name))
-                for k in NEW:zout.writestr(k,update[k])
+                def put(k,v):
+                    info=zipfile.ZipInfo(k,(2026,1,1,0,0,0))
+                    info.create_system=3
+                    info.external_attr=0o100644<<16
+                    zout.writestr(info,v,compress_type=zipfile.ZIP_DEFLATED,compresslevel=3)
+                for name in sorted(z.namelist()):
+                    if not include(name):continue
+                    put(name,update[name] if name in update else z.read(name))
+                for k in NEW:put(k,update[k])
             with zipfile.ZipFile(tmp) as checked:
                 require(checked.testzip() is None,'rebuilt ZIP CRC failure')
                 for k,v in update.items():
@@ -149,12 +216,20 @@ def linksafe(p):
     for k in (p,*p.parents):
         if k.exists() or k.is_symlink():
             st=k.lstat();require(not k.is_symlink() and not (getattr(st,'st_file_attributes',0)&0x400),"symlink/junction not allowed: "+str(k))
+def private_path(path):
+    require('..' not in path.parts and not any(x.rstrip(" .").casefold()=="steamapps" for x in (*path.parts,*path.resolve().parts)),
+            "Steam library / parent traversal refused: choose an independent private copy")
+    linksafe(path)
 def join(root,key):
-    require(not Path(key).is_absolute() and '..' not in Path(key).parts,'invalid relative path')
-    p=root/key;linksafe(p);return p
+    require(isinstance(key,str) and not Path(key).is_absolute() and not any(
+        x in ("",".","..") or x!=x.rstrip(" .") or ":" in x or "\\" in x for x in key.split("/")),
+        'invalid relative path')
+    p=root/key;linksafe(p)
+    if p.is_file():require(p.stat().st_nlink==1,'hardlinked file refused: '+key)
+    return p
 def rootok(root):
     require(root.name.lower()=='csgo' and root.parent.name.lower()=='game',"pass the private copy's game/csgo folder")
-    linksafe(root);require(root.is_dir(),'missing private game directory')
+    private_path(root);require(root.is_dir(),'missing private game directory')
 def procguard():
     if os.name!='nt':return
     t=subprocess.run(['tasklist','/FI','IMAGENAME eq cs2.exe','/FO','CSV','/NH'],stdout=subprocess.PIPE,stderr=subprocess.PIPE,check=True)
@@ -173,7 +248,7 @@ def staged(root,version):
         actual={p.relative_to(root).as_posix() for p in root.glob(pattern)}
         require(actual==set(expected),f'active plugin set differs from official package ({pattern}); use fresh private copy')
     for k in NEW:require(not join(root,k).exists(),"existing FairPractice or conflicting file: "+k)
-    return patched({k:join(root,k).read_bytes() for k in VP},version)
+    return patched({k:join(root,k).read_bytes() for k in VP+options(version)},version)
 def detect(root):
     rootok(root);k='addons/counterstrikesharp/shared/BotControllerApi/BotControllerApi.dll';old=join(root,k)
     require(old.is_file(),'no stock BotControllerApi assembly; use the official Windows private-server release')
@@ -192,7 +267,7 @@ def hash_if_file(p):
 def saved(root):
     b=join(root,BACK)
     m=json.loads(join(b,'manifest.json').read_text('utf-8'))
-    require(m['version'] in BIN and set(m['files'])==set(VP+[CFG]+OFFFILES+NEW),'invalid backup manifest')
+    require(m['version'] in BIN and set(m['files'])==set(VP+[CFG]+OFFFILES+NEW+options(m['version'])),'invalid backup manifest')
     for k,row in m['files'].items():
         if row['before'] is not None:require(hash_if_file(join(b,k))==row['before'],'backup mismatch: '+k)
     return b,m
